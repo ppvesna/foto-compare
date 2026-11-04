@@ -46,6 +46,20 @@ void main() {
       tester.getTopLeft(status).dy,
       greaterThanOrEqualTo(tester.getBottomLeft(commandBar).dy),
     );
+
+    final scrollbar = find.byType(Scrollbar);
+    final parameters = find.byKey(const ValueKey('active-parameter-0'));
+    final statusOrigin = tester.getTopLeft(status);
+    final parametersOrigin = tester.getTopLeft(parameters);
+    expect(tester.getBottomLeft(scrollbar).dy, lessThan(parametersOrigin.dy));
+
+    final scrollController = tester.widget<Scrollbar>(scrollbar).controller!;
+    expect(scrollController.position.maxScrollExtent, greaterThan(0));
+    scrollController.jumpTo(scrollController.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+
+    expect(tester.getTopLeft(status), statusOrigin);
+    expect(tester.getTopLeft(parameters), parametersOrigin);
     expect(tester.takeException(), isNull);
   });
 

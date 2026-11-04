@@ -2718,6 +2718,11 @@ class _CompareScreenState extends State<CompareScreen> {
         children: [
           _workspaceCommandBar(),
           Expanded(child: _hudWorkbench()),
+          if (_workspaceView != _WorkspaceView.comparison || _result == null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              child: _activeParameterStrip(),
+            ),
         ],
       ),
     );
@@ -3181,7 +3186,15 @@ class _CompareScreenState extends State<CompareScreen> {
               Positioned(
                 top: 12,
                 left: 12,
-                child: _activeStatusHud(maxWidth: constraints.maxWidth),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: max(0, constraints.maxHeight - 24),
+                  ),
+                  child: SingleChildScrollView(
+                    primary: false,
+                    child: _activeStatusHud(maxWidth: constraints.maxWidth),
+                  ),
+                ),
               ),
               if (_result != null)
                 Positioned(
@@ -3192,13 +3205,6 @@ class _CompareScreenState extends State<CompareScreen> {
                   ),
                 ),
             ],
-            if (_workspaceView != _WorkspaceView.comparison || _result == null)
-              Positioned(
-                right: 12,
-                bottom: 12,
-                left: 12,
-                child: _activeParameterStrip(),
-              ),
           ],
         );
       },
