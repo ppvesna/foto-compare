@@ -384,6 +384,82 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final role in [OrganizationRole.employee, OrganizationRole.admin]) {
+    testWidgets('${role.name} can change only its sample decision',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+      final approve = role == OrganizationRole.admin;
+      final workflow = _NineSampleWorkflowService(
+        latestStatus: approve ? 'blocked' : 'approved',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CompareScreen(
+              entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+              organizationAccess: OrganizationAccess.forRole(
+                organizationId: 'organization-1',
+                role: role,
+              ),
+              initialJob: const ProductionJobContext(
+                jobId: 'job-1',
+                jobNumber: 'WORK-001',
+                customerId: 'customer-1',
+                customerName: 'Заказчик',
+                customerConfirmed: true,
+              ),
+              productionWorkflowService: workflow,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('workspace-mode-comparison')));
+      await tester.pumpAndSettle();
+
+      final sample = find.text('№9');
+      await tester.ensureVisible(sample);
+      await tester.tap(sample);
+      await tester.pumpAndSettle();
+
+      final action = approve ? 'Допустить' : 'Заблокировать';
+      final button = find.widgetWithText(FilledButton, action);
+      expect(button, findsOneWidget);
+      expect(
+          find.widgetWithText(
+              FilledButton, approve ? 'Заблокировать' : 'Допустить'),
+          findsNothing);
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      if (!approve) {
+        await tester.enterText(find.byType(TextField), 'Дефект печати');
+      }
+      final dialog = find.byType(AlertDialog);
+      await tester.tap(find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(FilledButton, action),
+      ));
+      await tester.pumpAndSettle();
+
+      expect(workflow.changedAttempt, 'attempt-8');
+      expect(workflow.latestStatus, approve ? 'approved' : 'blocked');
+      expect(workflow.latestNote, approve ? '' : 'Дефект печати');
+      final row =
+          find.ancestor(of: sample, matching: find.byType(InkWell)).first;
+      expect(
+          find.descendant(
+              of: row,
+              matching: find.text(
+                approve ? 'Допущен' : 'Заблокирован',
+              )),
+          findsOneWidget);
+      expect(button, findsNothing);
+    });
+  }
+
   testWidgets('empty comparison keeps the main photo background',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(590, 700));
@@ -968,6 +1044,25 @@ class _SampleProtocolRepository extends MockProtocolCloudRepository
 }
 
 class _NineSampleWorkflowService implements ProductionWorkflowService {
+  _NineSampleWorkflowService({this.latestStatus = 'approved'});
+
+  String latestStatus;
+  String latestNote = '';
+  String? changedAttempt;
+
+  @override
+  Future<void> decideInspection({
+    required String attemptId,
+    required String expectedStatus,
+    required ProductionInspectionDecision decision,
+    String note = '',
+  }) async {
+    if (expectedStatus != latestStatus) throw StateError('Status changed');
+    changedAttempt = attemptId;
+    latestStatus = decision.name;
+    latestNote = note;
+  }
+
   @override
   Future<List<ProductionInspectionHistoryItem>> listInspectionHistory({
     required String organizationId,
@@ -992,8 +1087,8 @@ class _NineSampleWorkflowService implements ProductionWorkflowService {
         attemptedByUserId: 'employee-1',
         attemptedByName: 'Маша',
         attemptedAt: DateTime.utc(2026, 11, 2, 10, index),
-        decisionStatus: 'approved',
-        decisionNote: '',
+        decisionStatus: index == 8 ? latestStatus : 'approved',
+        decisionNote: index == 8 ? latestNote : '',
       ),
     );
   }

@@ -601,7 +601,8 @@ class _FakeWorkflowService implements ProductionWorkflowService {
 
   @override
   Future<void> decideInspection({
-    required String unitId,
+    required String attemptId,
+    required String expectedStatus,
     required ProductionInspectionDecision decision,
     String note = '',
   }) async {}

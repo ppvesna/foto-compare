@@ -129,7 +129,6 @@ class _CompareScreenState extends State<CompareScreen> {
   Stopwatch? _stageWatch;
   bool _aiLoading = false;
   CompareResult? _result;
-  ProductionUnitState? _productionInspectionState;
   bool _productionDecisionBusy = false;
   String _inspectionDecision = 'pending';
   String _inspectionDecisionNote = '';
@@ -319,7 +318,6 @@ class _CompareScreenState extends State<CompareScreen> {
   @override
   void initState() {
     super.initState();
-    _productionInspectionState = widget.inspectionUnit?.state;
     _applyInitialJob(widget.initialJob);
     _referenceRestorePending = widget.initialJob != null;
     _loadSavedReference();
@@ -367,7 +365,6 @@ class _CompareScreenState extends State<CompareScreen> {
       _loadInspectionHistory();
     }
     if (oldWidget.inspectionUnit?.id != widget.inspectionUnit?.id) {
-      setState(() => _productionInspectionState = widget.inspectionUnit?.state);
       _loadInspectionHistory();
     }
   }
@@ -2184,11 +2181,7 @@ class _CompareScreenState extends State<CompareScreen> {
         protocolId: protocolId,
         score: r.score,
       );
-      if (mounted &&
-          _productionInspectionState != ProductionUnitState.blocked) {
-        setState(
-            () => _productionInspectionState = ProductionUnitState.checking);
-      }
+      if (mounted) unawaited(_loadInspectionHistory());
     }
   }
 
@@ -3543,7 +3536,10 @@ class _CompareScreenState extends State<CompareScreen> {
 
   Widget _currentSampleStatusHud({required double maxWidth}) {
     final compact = maxWidth < 620;
-    final (label, color) = switch (_inspectionDecision) {
+    final status =
+        _inspectionHistoryByProtocol[_activeProtocolId]?.decisionStatus ??
+            _inspectionDecision;
+    final (label, color) = switch (status) {
       'approved' => ('ДОПУЩЕН', _hudGreen),
       'blocked' => ('СТОП', _hudError),
       _ => ('ПРОВЕРЕН', _hudWarning),
@@ -4571,7 +4567,6 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Widget _productionInspectionDecisionBar() {
-    final currentSampleDecided = _inspectionDecision != 'pending';
     return Container(
       height: 46,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -4593,13 +4588,6 @@ class _CompareScreenState extends State<CompareScreen> {
           padding: padding,
           visualDensity: VisualDensity.compact,
         );
-        final blockedStyle = FilledButton.styleFrom(
-          minimumSize: const Size(0, 34),
-          padding: padding,
-          visualDensity: VisualDensity.compact,
-          backgroundColor: const Color(0xFFB53B33),
-        );
-
         return Row(children: [
           Expanded(
             child: Tooltip(
@@ -4638,37 +4626,6 @@ class _CompareScreenState extends State<CompareScreen> {
                         size: 16,
                       ),
                 label: Text(compact ? 'AI' : 'AI-анализ'),
-              ),
-            ),
-          ),
-          SizedBox(width: gap),
-          Expanded(
-            child: FilledButton.tonalIcon(
-              key: const ValueKey('approve-production-unit'),
-              style: tonalStyle,
-              onPressed: _productionDecisionBusy || currentSampleDecided
-                  ? null
-                  : () => _decideProductionInspection(
-                        ProductionInspectionDecision.approved,
-                      ),
-              icon: const Icon(Icons.task_alt_rounded, size: 16),
-              label: const Text('Допустить'),
-            ),
-          ),
-          SizedBox(width: gap),
-          Expanded(
-            child: Tooltip(
-              message: 'Заблокировать образец',
-              child: FilledButton.icon(
-                key: const ValueKey('block-production-unit'),
-                style: blockedStyle,
-                onPressed: _productionDecisionBusy || currentSampleDecided
-                    ? null
-                    : () => _decideProductionInspection(
-                          ProductionInspectionDecision.blocked,
-                        ),
-                icon: const Icon(Icons.block_rounded, size: 16),
-                label: Text(compact ? 'Стоп' : 'Заблокировать'),
               ),
             ),
           ),
@@ -4935,7 +4892,7 @@ class _CompareScreenState extends State<CompareScreen> {
             attempt?.protocolId == _activeProtocolId);
     final decision = _sampleLedgerDecision(entry);
     final decisionLabel = _inspectionDecisionLabel(decision);
-    final decisionAt = protocol?.inspectionDecisionAt;
+    final decisionAt = attempt == null ? protocol?.inspectionDecisionAt : null;
     final status = decisionLabel.isNotEmpty && decisionAt != null
         ? '$decisionLabel · ${_protocolTime(decisionAt)}'
         : decisionLabel;
@@ -5029,7 +4986,9 @@ class _CompareScreenState extends State<CompareScreen> {
             ),
           ),
         ),
-        if (expanded)
+        if (expanded) ...[
+          if (attempt != null && widget.productionWorkflowService != null)
+            _sampleDecisionAction(entry, attempt),
           if (protocol != null && protocol.stages.isNotEmpty)
             _protocolStageTable(protocol.stages)
           else
@@ -5040,92 +4999,104 @@ class _CompareScreenState extends State<CompareScreen> {
                 style: TextStyle(fontSize: 11, color: Color(0xFFD8E4E8)),
               ),
             ),
+        ],
       ],
     );
   }
 
-  Future<void> _decideProductionInspection(
+  Widget _sampleDecisionAction(
+    _SampleLedgerEntry entry,
+    ProductionInspectionHistoryItem attempt,
+  ) {
+    final decision = switch (widget.organizationAccess.role) {
+      OrganizationRole.admin when attempt.decisionStatus != 'approved' =>
+        ProductionInspectionDecision.approved,
+      OrganizationRole.employee when attempt.decisionStatus != 'blocked' =>
+        ProductionInspectionDecision.blocked,
+      _ => null,
+    };
+    if (decision == null) return const SizedBox.shrink();
+    final approve = decision == ProductionInspectionDecision.approved;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: FilledButton.tonalIcon(
+          key: ValueKey('sample-decision-${entry.key}'),
+          onPressed: _productionDecisionBusy
+              ? null
+              : () => _decideSample(entry.sampleNo, attempt, decision),
+          icon: Icon(approve ? Icons.task_alt_rounded : Icons.block_rounded,
+              size: 16),
+          label: Text(approve ? 'Допустить' : 'Заблокировать'),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _decideSample(
+    int sampleNo,
+    ProductionInspectionHistoryItem attempt,
     ProductionInspectionDecision decision,
   ) async {
-    final unit = widget.inspectionUnit;
     final workflow = widget.productionWorkflowService;
-    if (unit == null || workflow == null || _result == null) return;
+    if (workflow == null || _productionDecisionBusy) return;
+    final approve = decision == ProductionInspectionDecision.approved;
+    final action = approve ? 'Допустить' : 'Заблокировать';
     var note = '';
-    if (decision == ProductionInspectionDecision.blocked) {
-      final controller = TextEditingController();
-      final submitted = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: Text('Заблокировать образец №$_sampleNo?'),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            minLines: 2,
-            maxLines: 5,
-            decoration: const InputDecoration(
-              labelText: 'Причина (необязательно)',
-            ),
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('$action образец №$sampleNo?'),
+        content: approve
+            ? null
+            : TextField(
+                autofocus: true,
+                minLines: 2,
+                maxLines: 5,
+                maxLength: 1000,
+                onChanged: (value) => note = value,
+                decoration: const InputDecoration(
+                  labelText: 'Причина (необязательно)',
+                ),
+              ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Отмена'),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Отмена'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Заблокировать'),
-            ),
-          ],
-        ),
-      );
-      if (submitted != true) return;
-      note = controller.text;
-    }
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(action),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || _productionDecisionBusy) return;
+
     setState(() => _productionDecisionBusy = true);
     try {
-      final keepsExistingProductionBlock =
-          decision == ProductionInspectionDecision.approved &&
-              _productionInspectionState == ProductionUnitState.blocked;
-      if (!keepsExistingProductionBlock) {
-        await workflow.decideInspection(
-          unitId: unit.id,
-          decision: decision,
-          note: note,
-        );
-      }
+      await workflow.decideInspection(
+        attemptId: attempt.attemptId,
+        expectedStatus: attempt.decisionStatus,
+        decision: decision,
+        note: note.trim(),
+      );
       if (!mounted) return;
-      setState(() {
-        if (!keepsExistingProductionBlock) {
-          _productionInspectionState =
-              decision == ProductionInspectionDecision.approved
-                  ? ProductionUnitState.approved
-                  : ProductionUnitState.blocked;
-        }
-        _inspectionDecision = decision == ProductionInspectionDecision.approved
-            ? 'approved'
-            : 'blocked';
-        _inspectionDecisionNote = note.trim();
-        _inspectionDecisionAt = DateTime.now();
-      });
-      await _saveCheckResult();
+      await _loadInspectionHistory();
       if (!mounted) return;
-      unawaited(_loadInspectionHistory());
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            keepsExistingProductionBlock
-                ? 'Образец $_sampleNo допущен. '
-                    'Производственная блокировка остаётся '
-                    'до решения администратора.'
-                : decision == ProductionInspectionDecision.approved
-                    ? 'Образец №$_sampleNo: допущен.'
-                    : 'Образец №$_sampleNo: заблокирован.',
-          ),
+              'Образец №$sampleNo: ${approve ? 'допущен' : 'заблокирован'}.'),
         ),
       );
     } catch (error) {
       if (mounted) {
-        await xpDlg(context, 'Решение не сохранено', error.toString());
+        await _loadInspectionHistory();
+        if (mounted) {
+          await xpDlg(context, 'Решение не сохранено', error.toString());
+        }
       }
     } finally {
       if (mounted) setState(() => _productionDecisionBusy = false);

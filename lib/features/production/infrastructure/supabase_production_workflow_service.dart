@@ -212,7 +212,7 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
     required double score,
   }) async {
     final response = await client.rpc(
-      'record_production_inspection_attempt_v1',
+      'record_production_sample_v1',
       params: {
         'target_unit': unitId,
         'target_protocol_id': protocolId,
@@ -224,14 +224,16 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
 
   @override
   Future<void> decideInspection({
-    required String unitId,
+    required String attemptId,
+    required String expectedStatus,
     required ProductionInspectionDecision decision,
     String note = '',
   }) async {
     await client.rpc(
-      'decide_production_inspection_v1',
+      'decide_production_sample_v1',
       params: {
-        'target_unit': unitId,
+        'target_attempt': attemptId,
+        'expected_status': expectedStatus,
         'requested_decision': decision.name,
         'target_note': note.trim(),
       },
