@@ -4898,12 +4898,6 @@ class _CompareScreenState extends State<CompareScreen> {
     final current = _activeProtocolId != null &&
         (protocol?.id == _activeProtocolId ||
             attempt?.protocolId == _activeProtocolId);
-    final decision = _sampleLedgerDecision(entry);
-    final decisionLabel = _inspectionDecisionLabel(decision);
-    final decisionAt = attempt == null ? protocol?.inspectionDecisionAt : null;
-    final status = decisionLabel.isNotEmpty && decisionAt != null
-        ? '$decisionLabel · ${_protocolTime(decisionAt)}'
-        : decisionLabel;
     final ai = protocol == null
         ? '—'
         : !protocol.aiAnalysisPerformed
@@ -4969,18 +4963,9 @@ class _CompareScreenState extends State<CompareScreen> {
                           flex: 3, color: const Color(0xFFFFA253), bold: true),
                       Expanded(
                         flex: 5,
-                        child: Row(
-                          children: [
-                            _sampleLedgerCell(
-                              status,
-                              flex: 1,
-                              color: _inspectionDecisionColor(decision),
-                              bold: true,
-                            ),
-                            if (attempt != null &&
-                                widget.productionWorkflowService != null)
-                              _sampleDecisionAction(entry, attempt),
-                          ],
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: _sampleStatusBadge(entry),
                         ),
                       ),
                       _sampleLedgerCell(
@@ -5022,31 +5007,78 @@ class _CompareScreenState extends State<CompareScreen> {
     );
   }
 
-  Widget _sampleDecisionAction(
-    _SampleLedgerEntry entry,
-    ProductionInspectionHistoryItem attempt,
-  ) {
-    final decision = switch (widget.organizationAccess.role) {
-      OrganizationRole.admin when attempt.decisionStatus != 'approved' =>
+  Widget _sampleStatusBadge(_SampleLedgerEntry entry) {
+    final status = _sampleLedgerDecision(entry);
+    final label = _inspectionDecisionLabel(status);
+    final color = _inspectionDecisionColor(status);
+    final attempt = entry.attempts.lastOrNull;
+    final action = switch (widget.organizationAccess.role) {
+      OrganizationRole.admin when status != 'approved' =>
         ProductionInspectionDecision.approved,
-      OrganizationRole.employee when attempt.decisionStatus != 'blocked' =>
+      OrganizationRole.employee when status != 'blocked' =>
         ProductionInspectionDecision.blocked,
       _ => null,
     };
-    if (decision == null) return const SizedBox.shrink();
-    final approve = decision == ProductionInspectionDecision.approved;
-    return IconButton(
-      key: ValueKey('sample-decision-${entry.key}'),
-      tooltip: approve ? 'Допустить' : 'Заблокировать',
-      onPressed: _productionDecisionBusy
-          ? null
-          : () => _decideSample(entry.sampleNo, attempt, decision),
-      visualDensity: VisualDensity.compact,
-      constraints: const BoxConstraints.tightFor(width: 32, height: 30),
-      padding: EdgeInsets.zero,
-      icon: Icon(approve ? Icons.task_alt_rounded : Icons.block_rounded),
-      iconSize: 17,
-      color: approve ? _hudGreen : _hudError,
+    final actionable = action != null &&
+        attempt != null &&
+        widget.productionWorkflowService != null;
+    final actionLabel = action == ProductionInspectionDecision.approved
+        ? 'Допустить'
+        : 'Заблокировать';
+    final decisionAt =
+        attempt == null ? entry.protocol?.inspectionDecisionAt : null;
+    final shape = StadiumBorder(
+      side:
+          BorderSide(color: color.withValues(alpha: actionable ? 0.55 : 0.28)),
+    );
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              label.isEmpty ? 'Без решения' : label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10,
+                height: 1.2,
+                fontWeight: FontWeight.w800,
+                color: color,
+              ),
+            ),
+          ),
+          if (actionable) ...[
+            const SizedBox(width: 3),
+            Icon(Icons.swap_horiz_rounded, color: color, size: 14),
+          ],
+        ],
+      ),
+    );
+    return Material(
+      color: color.withValues(alpha: actionable ? 0.16 : 0.09),
+      shape: shape,
+      clipBehavior: Clip.antiAlias,
+      child: actionable
+          ? Tooltip(
+              message: actionLabel,
+              child: InkWell(
+                key: ValueKey('sample-decision-${entry.key}'),
+                customBorder: shape,
+                hoverColor: color.withValues(alpha: 0.16),
+                onTap: _productionDecisionBusy
+                    ? null
+                    : () => _decideSample(entry.sampleNo, attempt, action),
+                child: content,
+              ),
+            )
+          : decisionAt == null
+              ? content
+              : Tooltip(
+                  message: '$label · ${_protocolTime(decisionAt)}',
+                  child: content,
+                ),
     );
   }
 

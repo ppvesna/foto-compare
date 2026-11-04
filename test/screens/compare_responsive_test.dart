@@ -435,6 +435,8 @@ void main() {
       await tester.ensureVisible(button);
       await tester.tap(button);
       await tester.pumpAndSettle();
+      expect(workflow.changedAttempt, isNull);
+      expect(workflow.latestStatus, approve ? 'blocked' : 'approved');
       if (!approve) {
         await tester.enterText(find.byType(TextField), 'Дефект печати');
       }
