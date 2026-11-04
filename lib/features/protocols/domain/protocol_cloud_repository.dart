@@ -40,9 +40,8 @@ abstract interface class ProtocolCloudRepository {
 }
 
 abstract interface class OrganizationProtocolLookup {
-  Future<CheckProtocol?> findOrganizationProtocol({
+  Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
     required String organizationId,
-    required String ownerUserId,
-    required String protocolId,
+    required Set<String> protocolIds,
   });
 }

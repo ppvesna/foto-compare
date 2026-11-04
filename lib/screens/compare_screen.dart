@@ -265,8 +265,8 @@ class _CompareScreenState extends State<CompareScreen> {
   CheckProtocol? _currentProtocol;
   Future<void> _cloudProtocolSyncQueue = Future<void>.value();
   String? _expandedSampleKey;
-  Future<CheckProtocol?>? _expandedSampleProtocol;
-  final _loadedSampleProtocols = <String, CheckProtocol>{};
+  Map<(String, String), CheckProtocol> _serverSampleProtocols = const {};
+  int _inspectionHistoryRequest = 0;
   final _sampleLedgerHorizontalScroll = ScrollController();
   Map<String, ProductionInspectionHistoryItem> _inspectionHistoryByProtocol =
       const {};
@@ -393,27 +393,40 @@ class _CompareScreenState extends State<CompareScreen> {
   Future<void> _loadInspectionHistory() async {
     final organizationId = widget.organizationAccess.organizationId;
     final workflow = widget.productionWorkflowService;
+    final request = ++_inspectionHistoryRequest;
     if (organizationId == null || workflow == null) return;
+    final jobId = _currentJobId;
+    final jobNumber = _currentJobNumber;
     try {
       final history = await workflow.listInspectionHistory(
         organizationId: organizationId,
-        search: _currentJobNumber,
+        search: jobNumber,
         limit: 100,
       );
-      if (!mounted) return;
+      if (!mounted || request != _inspectionHistoryRequest) return;
       final jobHistory = history
           .where(
             (item) =>
-                item.jobId == _currentJobId ||
-                (_currentJobNumber.isNotEmpty &&
-                    item.jobNumber == _currentJobNumber),
+                item.jobId == jobId ||
+                (jobNumber.isNotEmpty && item.jobNumber == jobNumber),
           )
           .toList(growable: false);
       final sampleKeys = {
         for (final item in jobHistory)
           '${item.batchNumber}:${item.unitNumber}:${item.inspectionNumber}',
       };
+      final serverProtocols = await _loadServerSampleProtocols(
+        organizationId,
+        jobHistory,
+      );
+      if (!mounted ||
+          request != _inspectionHistoryRequest ||
+          jobId != _currentJobId ||
+          jobNumber != _currentJobNumber) {
+        return;
+      }
       setState(() {
+        _serverSampleProtocols = serverProtocols;
         _serverInspectionHistory = jobHistory;
         _inspectionHistoryByProtocol = {
           for (final item in jobHistory)
@@ -426,6 +439,29 @@ class _CompareScreenState extends State<CompareScreen> {
       });
     } catch (_) {
       // Local protocols remain usable when the server history is unavailable.
+    }
+  }
+
+  Future<Map<(String, String), CheckProtocol>> _loadServerSampleProtocols(
+    String organizationId,
+    List<ProductionInspectionHistoryItem> history,
+  ) async {
+    final repository = widget.protocolCloudRepository;
+    if (repository is! OrganizationProtocolLookup) return const {};
+    final protocolIds = {
+      for (final item in history)
+        if (item.protocolId.isNotEmpty) item.protocolId,
+    };
+    if (protocolIds.isEmpty) return const {};
+    try {
+      return await (repository as OrganizationProtocolLookup)
+          .loadOrganizationProtocols(
+        organizationId: organizationId,
+        protocolIds: protocolIds,
+      );
+    } catch (_) {
+      // Server history still has the sample, score and decision.
+      return const {};
     }
   }
 
@@ -4698,7 +4734,11 @@ class _CompareScreenState extends State<CompareScreen> {
     for (final indexed in chronological.indexed) {
       final attempts = indexed.$2.value;
       final latest = attempts.last;
-      final protocol = localById[latest.protocolId];
+      final protocol = localById[latest.protocolId] ??
+          _serverSampleProtocols[(
+            latest.protocolOwnerUserId,
+            latest.protocolId
+          )];
       if (latest.protocolId.isNotEmpty) {
         representedProtocols.add(latest.protocolId);
       }
@@ -4889,164 +4929,118 @@ class _CompareScreenState extends State<CompareScreen> {
     final expansionKey = '${widget.organizationAccess.organizationId}:'
         '$_currentJobId:${entry.key}:${attempt?.attemptId}';
     final expanded = _expandedSampleKey == expansionKey;
-    return FutureBuilder<CheckProtocol?>(
-      key: ValueKey(expansionKey),
-      future: expanded ? _expandedSampleProtocol : null,
-      builder: (context, snapshot) {
-        final protocol = entry.protocol ?? _loadedSampleProtocols[expansionKey];
-        final current = _activeProtocolId != null &&
-            (protocol?.id == _activeProtocolId ||
-                attempt?.protocolId == _activeProtocolId);
-        final decision = _sampleLedgerDecision(entry);
-        final decisionLabel = _inspectionDecisionLabel(decision);
-        final decisionAt = protocol?.inspectionDecisionAt;
-        final status = decisionLabel.isNotEmpty && decisionAt != null
-            ? '$decisionLabel · ${_protocolTime(decisionAt)}'
-            : decisionLabel;
-        final ai = protocol == null
-            ? '—'
-            : !protocol.aiAnalysisPerformed
-                ? 'не выполнялся'
-                : protocol.aiVerdict.isEmpty
-                    ? 'выполнен'
-                    : protocol.aiVerdict;
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Material(
-              color: current
-                  ? const Color(0xFF28474C)
-                  : index.isEven
-                      ? const Color(0xFF202C30)
-                      : const Color(0xFF243237),
-              child: Semantics(
-                expanded: expanded,
-                child: InkWell(
-                  key: ValueKey('sample-ledger-row-${entry.key}'),
-                  onTap: () => setState(() {
-                    _expandedSampleKey = expanded ? null : expansionKey;
-                    _expandedSampleProtocol =
-                        !expanded && protocol == null && attempt != null
-                            ? _loadSampleProtocol(attempt).then((loaded) {
-                                if (mounted && loaded != null) {
-                                  _loadedSampleProtocols[expansionKey] = loaded;
-                                }
-                                return loaded;
-                              })
-                            : null;
-                  }),
-                  child: SizedBox(
-                    height: 31,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: Row(
-                        children: [
-                          _sampleLedgerCell(
-                            protocol == null
-                                ? 'ЭТАЛОН'
-                                : _protocolReferenceLabel(protocol),
-                            flex: 5,
-                            color: current ? _hudGreen : null,
-                            bold: current,
-                          ),
-                          Expanded(
-                            flex: 3,
-                            child: Row(
-                              children: [
-                                _sampleLedgerCell('№${entry.sampleNo}',
-                                    flex: 1,
-                                    color: current ? _hudGreen : null,
-                                    bold: current),
-                                Icon(
-                                  expanded
-                                      ? Icons.expand_less
-                                      : Icons.expand_more,
-                                  size: 14,
-                                  color: const Color(0xFFD8E4E8),
-                                ),
-                                const SizedBox(width: 4),
-                              ],
-                            ),
-                          ),
-                          _sampleLedgerCell(
-                              _protocolTime(_sampleLedgerCreatedAt(entry)),
-                              flex: 3),
-                          _sampleLedgerCell(
-                              '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
-                              flex: 3),
-                          _sampleLedgerCell(ai, flex: 5),
-                          _sampleLedgerCell('Проверен',
-                              flex: 3,
-                              color: const Color(0xFFFFA253),
-                              bold: true),
-                          _sampleLedgerCell(status,
-                              flex: 5,
-                              color: _inspectionDecisionColor(decision),
-                              bold: true),
-                          _sampleLedgerCell(
-                              attempt?.jobNumber ?? protocol?.jobNumber ?? '',
-                              flex: 4),
-                          _sampleLedgerCell(
-                              attempt?.customerName ??
-                                  protocol?.customerName ??
-                                  '',
-                              flex: 4),
-                          _sampleLedgerCell(
-                              attempt == null
-                                  ? '1'
-                                  : '${entry.attempts.length}',
-                              flex: 3),
-                          _sampleLedgerCell(attempt?.attemptedByName ?? '',
-                              flex: 4),
-                          _sampleLedgerCell(
-                              attempt?.decisionNote ??
-                                  protocol?.inspectionDecisionNote ??
-                                  '',
-                              flex: 5),
-                        ],
+    final protocol = entry.protocol;
+    final current = _activeProtocolId != null &&
+        (protocol?.id == _activeProtocolId ||
+            attempt?.protocolId == _activeProtocolId);
+    final decision = _sampleLedgerDecision(entry);
+    final decisionLabel = _inspectionDecisionLabel(decision);
+    final decisionAt = protocol?.inspectionDecisionAt;
+    final status = decisionLabel.isNotEmpty && decisionAt != null
+        ? '$decisionLabel · ${_protocolTime(decisionAt)}'
+        : decisionLabel;
+    final ai = protocol == null
+        ? '—'
+        : !protocol.aiAnalysisPerformed
+            ? 'не выполнялся'
+            : protocol.aiVerdict.isEmpty
+                ? 'выполнен'
+                : protocol.aiVerdict;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Material(
+          color: current
+              ? const Color(0xFF28474C)
+              : index.isEven
+                  ? const Color(0xFF202C30)
+                  : const Color(0xFF243237),
+          child: Semantics(
+            expanded: expanded,
+            child: InkWell(
+              key: ValueKey('sample-ledger-row-${entry.key}'),
+              onTap: () => setState(() {
+                _expandedSampleKey = expanded ? null : expansionKey;
+              }),
+              child: SizedBox(
+                height: 31,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Row(
+                    children: [
+                      _sampleLedgerCell(
+                        protocol == null
+                            ? 'ЭТАЛОН'
+                            : _protocolReferenceLabel(protocol),
+                        flex: 5,
+                        color: current ? _hudGreen : null,
+                        bold: current,
                       ),
-                    ),
+                      Expanded(
+                        flex: 3,
+                        child: Row(
+                          children: [
+                            _sampleLedgerCell('№${entry.sampleNo}',
+                                flex: 1,
+                                color: current ? _hudGreen : null,
+                                bold: current),
+                            Icon(
+                              expanded ? Icons.expand_less : Icons.expand_more,
+                              size: 14,
+                              color: const Color(0xFFD8E4E8),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                        ),
+                      ),
+                      _sampleLedgerCell(
+                          _protocolTime(_sampleLedgerCreatedAt(entry)),
+                          flex: 3),
+                      _sampleLedgerCell(
+                          '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
+                          flex: 3),
+                      _sampleLedgerCell(ai, flex: 5),
+                      _sampleLedgerCell('Проверен',
+                          flex: 3, color: const Color(0xFFFFA253), bold: true),
+                      _sampleLedgerCell(status,
+                          flex: 5,
+                          color: _inspectionDecisionColor(decision),
+                          bold: true),
+                      _sampleLedgerCell(
+                          attempt?.jobNumber ?? protocol?.jobNumber ?? '',
+                          flex: 4),
+                      _sampleLedgerCell(
+                          attempt?.customerName ?? protocol?.customerName ?? '',
+                          flex: 4),
+                      _sampleLedgerCell(
+                          attempt == null ? '1' : '${entry.attempts.length}',
+                          flex: 3),
+                      _sampleLedgerCell(attempt?.attemptedByName ?? '',
+                          flex: 4),
+                      _sampleLedgerCell(
+                          attempt?.decisionNote ??
+                              protocol?.inspectionDecisionNote ??
+                              '',
+                          flex: 5),
+                    ],
                   ),
                 ),
               ),
             ),
-            if (expanded)
-              if (protocol != null && protocol.stages.isNotEmpty)
-                _protocolStageTable(protocol.stages)
-              else
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    snapshot.connectionState == ConnectionState.waiting
-                        ? 'Загружаем таблицу результатов…'
-                        : snapshot.hasError
-                            ? 'Не удалось загрузить таблицу результатов. Откройте строку повторно.'
-                            : 'Таблица результатов для этой проверки недоступна.',
-                    style:
-                        const TextStyle(fontSize: 11, color: Color(0xFFD8E4E8)),
-                  ),
-                ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<CheckProtocol?> _loadSampleProtocol(
-    ProductionInspectionHistoryItem attempt,
-  ) async {
-    final repository = widget.protocolCloudRepository;
-    final organizationId = widget.organizationAccess.organizationId;
-    if (repository is! OrganizationProtocolLookup ||
-        organizationId == null ||
-        attempt.protocolId.isEmpty ||
-        attempt.protocolOwnerUserId.isEmpty) {
-      return null;
-    }
-    return (repository as OrganizationProtocolLookup).findOrganizationProtocol(
-      organizationId: organizationId,
-      ownerUserId: attempt.protocolOwnerUserId,
-      protocolId: attempt.protocolId,
+          ),
+        ),
+        if (expanded)
+          if (protocol != null && protocol.stages.isNotEmpty)
+            _protocolStageTable(protocol.stages)
+          else
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Text(
+                'Таблица результатов для этой проверки недоступна.',
+                style: TextStyle(fontSize: 11, color: Color(0xFFD8E4E8)),
+              ),
+            ),
+      ],
     );
   }
 

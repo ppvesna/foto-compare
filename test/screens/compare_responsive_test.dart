@@ -352,6 +352,10 @@ void main() {
     expect(find.text('№9'), findsOneWidget);
     expect(find.text('Допущен'), findsWidgets);
     final sample = find.text('№9');
+    final row = find.ancestor(of: sample, matching: find.byType(InkWell)).first;
+    final aiVerdict =
+        find.descendant(of: row, matching: find.text('AI: расхождений нет'));
+    expect(aiVerdict, findsOneWidget);
     await tester.ensureVisible(sample);
     await tester.tap(sample);
     await tester.pumpAndSettle();
@@ -360,7 +364,7 @@ void main() {
     expect(metric, findsOneWidget);
     expect(tester.getTopLeft(metric).dy,
         greaterThan(tester.getBottomLeft(sample).dy));
-    final row = find.ancestor(of: sample, matching: find.byType(InkWell)).first;
+    expect(aiVerdict, findsOneWidget);
     expect(
         find.descendant(of: row, matching: find.text('90.0%')), findsOneWidget);
     expect(
@@ -932,32 +936,34 @@ void main() {
 class _SampleProtocolRepository extends MockProtocolCloudRepository
     implements OrganizationProtocolLookup {
   @override
-  Future<CheckProtocol?> findOrganizationProtocol({
+  Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
     required String organizationId,
-    required String ownerUserId,
-    required String protocolId,
+    required Set<String> protocolIds,
   }) async {
-    if (organizationId != 'organization-1' || ownerUserId != 'employee-1') {
-      return null;
-    }
-    return CheckProtocol(
-      id: protocolId,
-      createdAt: DateTime.utc(2026, 11, 2, 10, 8),
-      score: 90,
-      verdict: 'Проверен',
-      refSize: '100×100',
-      cmpSize: '100×100',
-      labId: '-',
-      labMatch: null,
-      stages: [
-        CheckProtocolStage(
-          name: 'Цвет',
-          status: 'Проверен',
-          metric: 'ΔE для $protocolId',
-          comment: '',
+    if (organizationId != 'organization-1') return const {};
+    return {
+      for (final protocolId in protocolIds)
+        ('employee-1', protocolId): CheckProtocol(
+          id: protocolId,
+          createdAt: DateTime.utc(2026, 11, 2, 10, 8),
+          score: 90,
+          verdict: 'Проверен',
+          refSize: '100×100',
+          cmpSize: '100×100',
+          labId: '-',
+          labMatch: null,
+          aiAnalysisPerformed: protocolId == 'protocol-8',
+          aiVerdict: protocolId == 'protocol-8' ? 'AI: расхождений нет' : '',
+          stages: [
+            CheckProtocolStage(
+              name: 'Цвет',
+              status: 'Проверен',
+              metric: 'ΔE для $protocolId',
+              comment: '',
+            ),
+          ],
         ),
-      ],
-    );
+    };
   }
 }
 

@@ -133,22 +133,23 @@ class SupabaseProtocolCloudRepository
   }
 
   @override
-  Future<CheckProtocol?> findOrganizationProtocol({
+  Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
     required String organizationId,
-    required String ownerUserId,
-    required String protocolId,
+    required Set<String> protocolIds,
   }) async {
-    final row = await client
+    if (protocolIds.isEmpty) return const {};
+    final rows = await client
         .from('cloud_check_protocols')
-        .select('protocol_data')
+        .select('owner_user_id, protocol_id, protocol_data')
         .eq('organization_id', organizationId)
-        .eq('owner_user_id', ownerUserId)
-        .eq('protocol_id', protocolId)
-        .maybeSingle();
-    if (row == null) return null;
-    return CheckProtocol.fromJson(
-      Map<String, dynamic>.from(row['protocol_data'] as Map),
-    );
+        .inFilter('protocol_id', protocolIds.toList());
+    return {
+      for (final row in rows)
+        (row['owner_user_id'] as String, row['protocol_id'] as String):
+            CheckProtocol.fromJson(
+          Map<String, dynamic>.from(row['protocol_data'] as Map),
+        ),
+    };
   }
 
   @override
