@@ -3352,7 +3352,15 @@ class _CompareScreenState extends State<CompareScreen> {
                 ],
               ),
               if (_currentJobNumber.isNotEmpty)
-                line('РАБОТА', _currentJobNumber, _hudGreen),
+                line(
+                  'РАБОТА',
+                  _currentJobNumber,
+                  _serverInspectionHistory.any(
+                    (sample) => sample.decisionStatus == 'blocked',
+                  )
+                      ? _hudError
+                      : _hudGreen,
+                ),
               if (_savedRefLabel != null && _savedRefLabel!.trim().isNotEmpty)
                 line(
                   'ЭТАЛОН',
@@ -4959,10 +4967,22 @@ class _CompareScreenState extends State<CompareScreen> {
                       _sampleLedgerCell(ai, flex: 5),
                       _sampleLedgerCell('Проверен',
                           flex: 3, color: const Color(0xFFFFA253), bold: true),
-                      _sampleLedgerCell(status,
-                          flex: 5,
-                          color: _inspectionDecisionColor(decision),
-                          bold: true),
+                      Expanded(
+                        flex: 5,
+                        child: Row(
+                          children: [
+                            _sampleLedgerCell(
+                              status,
+                              flex: 1,
+                              color: _inspectionDecisionColor(decision),
+                              bold: true,
+                            ),
+                            if (attempt != null &&
+                                widget.productionWorkflowService != null)
+                              _sampleDecisionAction(entry, attempt),
+                          ],
+                        ),
+                      ),
                       _sampleLedgerCell(
                           attempt?.jobNumber ?? protocol?.jobNumber ?? '',
                           flex: 4),
@@ -4987,8 +5007,6 @@ class _CompareScreenState extends State<CompareScreen> {
           ),
         ),
         if (expanded) ...[
-          if (attempt != null && widget.productionWorkflowService != null)
-            _sampleDecisionAction(entry, attempt),
           if (protocol != null && protocol.stages.isNotEmpty)
             _protocolStageTable(protocol.stages)
           else
@@ -5017,20 +5035,18 @@ class _CompareScreenState extends State<CompareScreen> {
     };
     if (decision == null) return const SizedBox.shrink();
     final approve = decision == ProductionInspectionDecision.approved;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: FilledButton.tonalIcon(
-          key: ValueKey('sample-decision-${entry.key}'),
-          onPressed: _productionDecisionBusy
-              ? null
-              : () => _decideSample(entry.sampleNo, attempt, decision),
-          icon: Icon(approve ? Icons.task_alt_rounded : Icons.block_rounded,
-              size: 16),
-          label: Text(approve ? 'Допустить' : 'Заблокировать'),
-        ),
-      ),
+    return IconButton(
+      key: ValueKey('sample-decision-${entry.key}'),
+      tooltip: approve ? 'Допустить' : 'Заблокировать',
+      onPressed: _productionDecisionBusy
+          ? null
+          : () => _decideSample(entry.sampleNo, attempt, decision),
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 32, height: 30),
+      padding: EdgeInsets.zero,
+      icon: Icon(approve ? Icons.task_alt_rounded : Icons.block_rounded),
+      iconSize: 17,
+      color: approve ? _hudGreen : _hudError,
     );
   }
 

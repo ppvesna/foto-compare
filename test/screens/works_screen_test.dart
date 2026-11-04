@@ -55,7 +55,7 @@ void main() {
               organizationId: 'org-1',
               role: OrganizationRole.employee,
             ),
-            workflowService: _FakeWorkflowService(),
+            workflowService: _FakeWorkflowService(sampleBlocked: true),
             onOpenComparison: (_) {},
             onOpenChat: (_) {},
           ),
@@ -63,6 +63,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+
+    final workNumber = tester.widget<Text>(find.text('VESNA-500'));
+    expect(workNumber.style?.color, const Color(0xFFA22D25));
+    expect(find.text('В работе'), findsWidgets);
+    expect(find.text('Остановлена'), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('work-menu-job-500')));
     await tester.pumpAndSettle();
@@ -417,10 +422,12 @@ class _RepeatWorkflowService extends _FakeWorkflowService {
 class _FakeWorkflowService implements ProductionWorkflowService {
   final bool customerMode;
   final bool readOnlyMode;
+  final bool sampleBlocked;
 
   _FakeWorkflowService({
     this.customerMode = false,
     this.readOnlyMode = false,
+    this.sampleBlocked = false,
   });
 
   ProductionWorkSummary get work => ProductionWorkSummary(
@@ -430,8 +437,11 @@ class _FakeWorkflowService implements ProductionWorkflowService {
         customerName: 'Заказчик 500',
         jobStatus: 'active',
         stage: ProductionStage.printing,
-        flowState: ProductionFlowState.blocked,
-        activeBlockCount: 1,
+        flowState: sampleBlocked
+            ? ProductionFlowState.ready
+            : ProductionFlowState.blocked,
+        activeBlockCount: sampleBlocked ? 0 : 1,
+        hasBlockedSamples: sampleBlocked,
         updatedAt: DateTime.utc(2026, 10, 3),
         canAdvance: !customerMode && !readOnlyMode,
         canAssignControllers: false,

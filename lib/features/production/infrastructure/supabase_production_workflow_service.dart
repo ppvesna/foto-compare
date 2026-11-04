@@ -26,17 +26,21 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
     String? cursorId,
     int pageSize = 50,
   }) async {
-    final response = await client.rpc(
-      'list_production_works_v2',
-      params: {
-        'target_organization': organizationId,
-        'search_text': search.trim(),
-        'requested_view': view.wireValue,
-        'cursor_updated_at': cursorUpdatedAt?.toUtc().toIso8601String(),
-        'cursor_id': cursorId,
-        'page_size': pageSize + 1,
-      },
-    );
+    final params = {
+      'target_organization': organizationId,
+      'search_text': search.trim(),
+      'requested_view': view.wireValue,
+      'cursor_updated_at': cursorUpdatedAt?.toUtc().toIso8601String(),
+      'cursor_id': cursorId,
+      'page_size': pageSize + 1,
+    };
+    Object? response;
+    try {
+      response = await client.rpc('list_production_works_v3', params: params);
+    } on PostgrestException catch (error) {
+      if (error.code != 'PGRST202') rethrow;
+      response = await client.rpc('list_production_works_v2', params: params);
+    }
     final rows = (response as List? ?? const [])
         .map((row) => _summary(Map<String, dynamic>.from(row as Map)))
         .toList(growable: true);
@@ -350,6 +354,7 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
       jobStatus: row['job_status'] as String? ?? 'active',
       stage: ProductionStage.fromWire(row['stage_code'] as String?),
       flowState: ProductionFlowState.fromWire(row['flow_state'] as String?),
+      hasBlockedSamples: row['has_blocked_samples'] == true,
       activeBlockCount:
           activeBlockCount ?? (row['active_block_count'] as num?)?.toInt() ?? 0,
       updatedAt: DateTime.tryParse(row['updated_at'] as String? ?? '') ??

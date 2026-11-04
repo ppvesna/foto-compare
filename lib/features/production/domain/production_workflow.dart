@@ -103,6 +103,7 @@ class ProductionWorkSummary {
   final ProductionStage stage;
   final ProductionFlowState flowState;
   final int activeBlockCount;
+  final bool hasBlockedSamples;
   final DateTime updatedAt;
   final bool canAdvance;
   final bool canAssignControllers;
@@ -122,6 +123,7 @@ class ProductionWorkSummary {
     required this.stage,
     required this.flowState,
     required this.activeBlockCount,
+    this.hasBlockedSamples = false,
     required this.updatedAt,
     required this.canAdvance,
     required this.canAssignControllers,

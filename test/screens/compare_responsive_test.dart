@@ -420,17 +420,18 @@ void main() {
       await tester.pumpAndSettle();
 
       final sample = find.text('№9');
-      await tester.ensureVisible(sample);
-      await tester.tap(sample);
-      await tester.pumpAndSettle();
-
+      final row =
+          find.ancestor(of: sample, matching: find.byType(InkWell)).first;
       final action = approve ? 'Допустить' : 'Заблокировать';
-      final button = find.widgetWithText(FilledButton, action);
+      final button = find.descendant(of: row, matching: find.byTooltip(action));
       expect(button, findsOneWidget);
       expect(
-          find.widgetWithText(
-              FilledButton, approve ? 'Заблокировать' : 'Допустить'),
-          findsNothing);
+        find.descendant(
+          of: row,
+          matching: find.byTooltip(approve ? 'Заблокировать' : 'Допустить'),
+        ),
+        findsNothing,
+      );
       await tester.ensureVisible(button);
       await tester.tap(button);
       await tester.pumpAndSettle();
@@ -447,8 +448,6 @@ void main() {
       expect(workflow.changedAttempt, 'attempt-8');
       expect(workflow.latestStatus, approve ? 'approved' : 'blocked');
       expect(workflow.latestNote, approve ? '' : 'Дефект печати');
-      final row =
-          find.ancestor(of: sample, matching: find.byType(InkWell)).first;
       expect(
           find.descendant(
               of: row,

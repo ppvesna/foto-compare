@@ -626,6 +626,7 @@ class _WorksScreenState extends State<WorksScreen> {
     final blocked = work.flowState == ProductionFlowState.blocked;
     final canOpenComparison =
         widget.overlayMode && work.jobStatus == 'active' && work.canBlock;
+    final highlight = blocked || work.hasBlockedSamples;
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -642,7 +643,7 @@ class _WorksScreenState extends State<WorksScreen> {
                 width: 5,
                 height: 42,
                 decoration: BoxDecoration(
-                  color: blocked
+                  color: highlight
                       ? const Color(0xFFC8463B)
                       : work.flowState == ProductionFlowState.completed ||
                               work.jobStatus != 'active'
@@ -660,9 +661,11 @@ class _WorksScreenState extends State<WorksScreen> {
                       work.jobNumber,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w900,
-                        color: AppTheme.graphite,
+                        color: highlight
+                            ? const Color(0xFFA22D25)
+                            : AppTheme.graphite,
                       ),
                     ),
                     const SizedBox(height: 3),
