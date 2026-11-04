@@ -6,7 +6,8 @@ import '../../../capabilities/storage/storage.dart';
 import '../domain/check_protocol.dart';
 import '../domain/protocol_cloud_repository.dart';
 
-class SupabaseProtocolCloudRepository implements ProtocolCloudRepository {
+class SupabaseProtocolCloudRepository
+    implements ProtocolCloudRepository, OrganizationProtocolLookup {
   final SupabaseClient client;
   final CloudStorage storage;
   final String ownerUserId;
@@ -129,6 +130,25 @@ class SupabaseProtocolCloudRepository implements ProtocolCloudRepository {
         sampleObjectPath: data['sample_object_path'] as String?,
       );
     }).toList();
+  }
+
+  @override
+  Future<CheckProtocol?> findOrganizationProtocol({
+    required String organizationId,
+    required String ownerUserId,
+    required String protocolId,
+  }) async {
+    final row = await client
+        .from('cloud_check_protocols')
+        .select('protocol_data')
+        .eq('organization_id', organizationId)
+        .eq('owner_user_id', ownerUserId)
+        .eq('protocol_id', protocolId)
+        .maybeSingle();
+    if (row == null) return null;
+    return CheckProtocol.fromJson(
+      Map<String, dynamic>.from(row['protocol_data'] as Map),
+    );
   }
 
   @override

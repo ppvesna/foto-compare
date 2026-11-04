@@ -328,6 +328,7 @@ void main() {
               customerConfirmed: true,
             ),
             productionWorkflowService: _NineSampleWorkflowService(),
+            protocolCloudRepository: _SampleProtocolRepository(),
           ),
         ),
       ),
@@ -346,6 +347,28 @@ void main() {
     expect(find.byKey(const ValueKey('sample-check-ledger')), findsOneWidget);
     expect(find.text('№9'), findsOneWidget);
     expect(find.text('Допущен'), findsWidgets);
+    final sample = find.text('№9');
+    await tester.ensureVisible(sample);
+    await tester.tap(sample);
+    await tester.pumpAndSettle();
+
+    final protocol = find.text('Протокол проверки · Образец №9');
+    expect(protocol, findsOneWidget);
+    expect(tester.getTopLeft(protocol).dy,
+        greaterThan(tester.getBottomLeft(sample).dy));
+    expect(find.text('ΔE для protocol-8'), findsOneWidget);
+    expect(find.byType(BottomSheet), findsNothing);
+
+    await tester.tap(sample);
+    await tester.pumpAndSettle();
+    expect(protocol, findsNothing);
+
+    await tester.tap(find.byTooltip('Ещё'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Данные и параметры'));
+    await tester.pumpAndSettle();
+    expect(find.text('Работа и образец'), findsOneWidget);
+    expect(find.text('Протокол проверки'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -896,6 +919,38 @@ void main() {
     expect(find.text('Эталон · точка 2'), findsNothing);
     expect(tester.takeException(), isNull);
   });
+}
+
+class _SampleProtocolRepository extends MockProtocolCloudRepository
+    implements OrganizationProtocolLookup {
+  @override
+  Future<CheckProtocol?> findOrganizationProtocol({
+    required String organizationId,
+    required String ownerUserId,
+    required String protocolId,
+  }) async {
+    if (organizationId != 'organization-1' || ownerUserId != 'employee-1') {
+      return null;
+    }
+    return CheckProtocol(
+      id: protocolId,
+      createdAt: DateTime.utc(2026, 11, 2, 10, 8),
+      score: 90,
+      verdict: 'Проверен',
+      refSize: '100×100',
+      cmpSize: '100×100',
+      labId: '-',
+      labMatch: null,
+      stages: [
+        CheckProtocolStage(
+          name: 'Цвет',
+          status: 'Проверен',
+          metric: 'ΔE для $protocolId',
+          comment: '',
+        ),
+      ],
+    );
+  }
 }
 
 class _NineSampleWorkflowService implements ProductionWorkflowService {

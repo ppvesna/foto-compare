@@ -264,7 +264,8 @@ class _CompareScreenState extends State<CompareScreen> {
   int? _activeProtocolSampleNo;
   CheckProtocol? _currentProtocol;
   Future<void> _cloudProtocolSyncQueue = Future<void>.value();
-  final _sampleLedgerScrollCtrl = ScrollController();
+  String? _expandedSampleKey;
+  Future<CheckProtocol?>? _expandedSampleProtocol;
   Map<String, ProductionInspectionHistoryItem> _inspectionHistoryByProtocol =
       const {};
   List<ProductionInspectionHistoryItem> _serverInspectionHistory = const [];
@@ -1294,7 +1295,6 @@ class _CompareScreenState extends State<CompareScreen> {
       _onCameraCalibrationProfile,
     );
     _workspaceScrollCtrl.dispose();
-    _sampleLedgerScrollCtrl.dispose();
     _refAlignCtrl.dispose();
     _cmpAlignCtrl.dispose();
     _resultCmpCtrl.dispose();
@@ -4400,19 +4400,17 @@ class _CompareScreenState extends State<CompareScreen> {
         final visibleEntries = _sampleLedgerEntries(
           CheckHistoryService.checks.value,
         );
-        final hasPreviousChecks = visibleEntries.isNotEmpty;
-        final ledgerHeight = _sampleLedgerHeight(visibleEntries.length);
+        final showLedger =
+            r != null || (visibleEntries.isNotEmpty && !_comparing);
+        final ledgerHeight =
+            showLedger ? _sampleLedgerHeight(visibleEntries.length) : 0.0;
         final chromeHeight = r == null
-            ? hasPreviousChecks
-                ? ledgerHeight
-                : 0.0
-            : 70.0 +
-                ledgerHeight +
-                (widget.inspectionUnit == null ? 0.0 : 46.0);
+            ? 0.0
+            : 70.0 + (widget.inspectionUnit == null ? 0.0 : 46.0);
         final naturalHeight = availableWidth * 9 / 16 + chromeHeight;
-        final stageHeight = max(viewportHeight, naturalHeight);
+        final stageHeight = max(viewportHeight - ledgerHeight, naturalHeight);
 
-        return SizedBox(
+        final stage = SizedBox(
           width: double.infinity,
           height: stageHeight,
           child: ClipRRect(
@@ -4471,7 +4469,6 @@ class _CompareScreenState extends State<CompareScreen> {
                     _resultModeHud(),
                     if (widget.inspectionUnit != null)
                       _productionInspectionDecisionBar(),
-                    _sampleCheckLedger(height: ledgerHeight),
                   ] else if (_comparing)
                     const Expanded(
                       child: Center(
@@ -4510,13 +4507,17 @@ class _CompareScreenState extends State<CompareScreen> {
                         ],
                       ),
                     ),
-                    if (hasPreviousChecks)
-                      _sampleCheckLedger(height: ledgerHeight),
                   ],
                 ],
               ),
             ),
           ),
+        );
+
+        if (!showLedger) return stage;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [stage, _sampleCheckLedger()],
         );
       },
     );
@@ -4644,7 +4645,9 @@ class _CompareScreenState extends State<CompareScreen> {
       if (jobNumber.isEmpty) return protocol.jobId == jobId;
       return protocol.jobId == jobId || protocol.jobNumber == jobNumber;
     }).toList();
-    final current = _currentProtocol;
+    final result = _result;
+    final current = _currentProtocol ??
+        (result == null ? null : _currentProtocolForSharing(result));
     if (current != null && !list.any((protocol) => protocol.id == current.id)) {
       list.add(current);
     }
@@ -4740,14 +4743,6 @@ class _CompareScreenState extends State<CompareScreen> {
         _ => const Color(0xFF9EB0B5),
       };
 
-  String _protocolDecisionLabel(CheckProtocol protocol) {
-    return _inspectionDecisionLabel(_resolvedProtocolDecision(protocol));
-  }
-
-  Color _protocolDecisionColor(CheckProtocol protocol) {
-    return _inspectionDecisionColor(_resolvedProtocolDecision(protocol));
-  }
-
   String _resolvedProtocolDecision(CheckProtocol protocol) {
     final localDecision = protocol.inspectionDecision;
     if (localDecision == 'approved' || localDecision == 'blocked') {
@@ -4795,339 +4790,230 @@ class _CompareScreenState extends State<CompareScreen> {
     return 27 + visibleRows * 31;
   }
 
-  Widget _sampleCheckLedger({required double height}) {
-    return SizedBox(
+  Widget _sampleCheckLedger() {
+    return DecoratedBox(
       key: const ValueKey('sample-check-ledger'),
-      height: height,
-      child: DecoratedBox(
-        decoration: const BoxDecoration(
-          color: Color(0xFF202C30),
-          border: Border(
-            top: BorderSide(color: Color(0xFF4D6870)),
-          ),
-        ),
-        child: ValueListenableBuilder<List<CheckProtocol>>(
-          valueListenable: CheckHistoryService.checks,
-          builder: (context, protocols, _) {
-            final rows = _sampleLedgerEntries(protocols);
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(
-                  height: 27,
+      decoration: const BoxDecoration(
+        color: Color(0xFF202C30),
+        border: Border(top: BorderSide(color: Color(0xFF4D6870))),
+      ),
+      child: ValueListenableBuilder<List<CheckProtocol>>(
+        valueListenable: CheckHistoryService.checks,
+        builder: (context, protocols, _) {
+          final rows = _sampleLedgerEntries(protocols);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                height: 27,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                color: const Color(0xFF2B3B40),
+                child: Row(
+                  children: [
+                    _sampleLedgerCell('Эталон', flex: 4, bold: true),
+                    _sampleLedgerCell('Образец', flex: 2, bold: true),
+                    _sampleLedgerCell('Время', flex: 2, bold: true),
+                    _sampleLedgerCell('AI',
+                        flex: 1, bold: true, align: TextAlign.center),
+                    _sampleLedgerCell('Этап', flex: 2, bold: true),
+                    _sampleLedgerCell('Статус', flex: 3, bold: true),
+                    const SizedBox(width: 16),
+                  ],
+                ),
+              ),
+              if (rows.isEmpty)
+                const SizedBox(
+                  height: 31,
+                  child: Center(
+                    child: Text(
+                      'Проверка ещё не сохранена',
+                      style: TextStyle(fontSize: 10, color: Color(0xFF9EB0B5)),
+                    ),
+                  ),
+                ),
+              for (final (index, entry) in rows.indexed)
+                _sampleLedgerRow(entry, index),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _sampleLedgerRow(_SampleLedgerEntry entry, int index) {
+    final attempt = entry.attempts.lastOrNull;
+    final expansionKey = '$_currentJobId:${entry.key}:${attempt?.attemptId}';
+    final expanded = _expandedSampleKey == expansionKey;
+    final protocol = entry.protocol;
+    final current = _activeProtocolId != null &&
+        (protocol?.id == _activeProtocolId ||
+            attempt?.protocolId == _activeProtocolId);
+    final decision = _sampleLedgerDecision(entry);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Material(
+          color: current
+              ? const Color(0xFF28474C)
+              : index.isEven
+                  ? const Color(0xFF202C30)
+                  : const Color(0xFF243237),
+          child: Semantics(
+            expanded: expanded,
+            child: InkWell(
+              key: ValueKey('sample-ledger-row-${entry.key}'),
+              onTap: () => setState(() {
+                _expandedSampleKey = expanded ? null : expansionKey;
+                _expandedSampleProtocol =
+                    !expanded && protocol == null && attempt != null
+                        ? _loadSampleProtocol(attempt)
+                        : null;
+              }),
+              child: SizedBox(
+                height: 31,
+                child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10),
-                  color: const Color(0xFF2B3B40),
                   child: Row(
                     children: [
-                      _sampleLedgerCell('Эталон', flex: 4, bold: true),
-                      _sampleLedgerCell('Образец', flex: 2, bold: true),
-                      _sampleLedgerCell('Время', flex: 2, bold: true),
                       _sampleLedgerCell(
-                        'AI',
+                        protocol == null
+                            ? 'ЭТАЛОН'
+                            : _protocolReferenceLabel(protocol),
+                        flex: 4,
+                        color: current ? _hudGreen : null,
+                        bold: current,
+                      ),
+                      _sampleLedgerCell('№${entry.sampleNo}',
+                          flex: 2,
+                          color: current ? _hudGreen : null,
+                          bold: current),
+                      _sampleLedgerCell(
+                          _protocolTime(_sampleLedgerCreatedAt(entry)),
+                          flex: 2),
+                      _sampleLedgerCell(
+                        protocol?.aiAnalysisPerformed == true ? '✓' : '—',
                         flex: 1,
+                        color: protocol?.aiAnalysisPerformed == true
+                            ? _hudGreen
+                            : null,
                         bold: true,
                         align: TextAlign.center,
                       ),
-                      _sampleLedgerCell('Этап', flex: 2, bold: true),
-                      _sampleLedgerCell('Статус', flex: 3, bold: true),
+                      _sampleLedgerCell('Проверен',
+                          flex: 2, color: const Color(0xFFFFA253), bold: true),
+                      _sampleLedgerCell(_inspectionDecisionLabel(decision),
+                          flex: 3,
+                          color: _inspectionDecisionColor(decision),
+                          bold: true),
+                      Icon(expanded ? Icons.expand_less : Icons.expand_more,
+                          size: 16, color: const Color(0xFFD8E4E8)),
                     ],
                   ),
                 ),
-                Expanded(
-                  child: rows.isEmpty
-                      ? const Center(
-                          child: Text(
-                            'Проверка ещё не сохранена',
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: Color(0xFF9EB0B5),
-                            ),
-                          ),
-                        )
-                      : Scrollbar(
-                          controller: _sampleLedgerScrollCtrl,
-                          thumbVisibility: rows.length > 5,
-                          child: ListView.builder(
-                            controller: _sampleLedgerScrollCtrl,
-                            padding: EdgeInsets.zero,
-                            itemCount: rows.length,
-                            itemExtent: 31,
-                            itemBuilder: (context, index) {
-                              final entry = rows[index];
-                              final protocol = entry.protocol;
-                              final latestAttempt = entry.attempts.isEmpty
-                                  ? null
-                                  : entry.attempts.last;
-                              final current =
-                                  protocol?.id == _activeProtocolId ||
-                                      latestAttempt?.protocolId ==
-                                          _activeProtocolId;
-                              final decision = _sampleLedgerDecision(entry);
-                              final statusColor =
-                                  _inspectionDecisionColor(decision);
-                              return Material(
-                                color: current
-                                    ? const Color(0xFF28474C)
-                                    : index.isEven
-                                        ? const Color(0xFF202C30)
-                                        : const Color(0xFF243237),
-                                child: InkWell(
-                                  key: ValueKey(
-                                    'sample-ledger-row-${entry.key}',
-                                  ),
-                                  onTap: () => protocol != null
-                                      ? _showCheckSummary(
-                                          protocol,
-                                          sampleNo: entry.sampleNo,
-                                        )
-                                      : _showServerCheckSummary(entry),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        _sampleLedgerCell(
-                                          protocol == null
-                                              ? 'ЭТАЛОН'
-                                              : _protocolReferenceLabel(
-                                                  protocol),
-                                          flex: 4,
-                                          color: current ? _hudGreen : null,
-                                          bold: current,
-                                        ),
-                                        _sampleLedgerCell(
-                                          '№${entry.sampleNo}',
-                                          flex: 2,
-                                          color: current ? _hudGreen : null,
-                                          bold: current,
-                                        ),
-                                        _sampleLedgerCell(
-                                          _protocolTime(
-                                            _sampleLedgerCreatedAt(entry),
-                                          ),
-                                          flex: 2,
-                                        ),
-                                        _sampleLedgerCell(
-                                          protocol?.aiAnalysisPerformed == true
-                                              ? '✓'
-                                              : '—',
-                                          flex: 1,
-                                          color:
-                                              protocol?.aiAnalysisPerformed ==
-                                                      true
-                                                  ? _hudGreen
-                                                  : null,
-                                          bold: true,
-                                          align: TextAlign.center,
-                                        ),
-                                        _sampleLedgerCell(
-                                          'Проверен',
-                                          flex: 2,
-                                          color: const Color(0xFFFFA253),
-                                          bold: true,
-                                        ),
-                                        _sampleLedgerCell(
-                                          _inspectionDecisionLabel(decision),
-                                          flex: 3,
-                                          color: statusColor,
-                                          bold: true,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                ),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showCheckSummary(
-    CheckProtocol protocol, {
-    int? sampleNo,
-  }) async {
-    CheckProtocolStage? stageContaining(String pattern) {
-      final lower = pattern.toLowerCase();
-      for (final stage in protocol.stages) {
-        if (stage.name.toLowerCase().contains(lower)) return stage;
-      }
-      return null;
-    }
-
-    final colorStage = stageContaining('цвет');
-    final geometryStage = stageContaining('геометр');
-    final ocrStage = stageContaining('ocr');
-    final barcodeStage = stageContaining('штрих');
-    final decisionLabel = _protocolDecisionLabel(protocol);
-    final decisionColor = _protocolDecisionColor(protocol);
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 520),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 22),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'Образец №${sampleNo ?? protocol.sampleNo}',
-                        style: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w900,
-                        ),
-                      ),
-                    ),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        const Text(
-                          'Проверен',
-                          style: TextStyle(
-                            color: Color(0xFFFFA253),
-                            fontSize: 13,
-                            fontWeight: FontWeight.w900,
-                          ),
-                        ),
-                        if (decisionLabel.isNotEmpty)
-                          Text(
-                            decisionLabel,
-                            style: TextStyle(
-                              color: decisionColor,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w900,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '${_protocolReferenceLabel(protocol)} · '
-                  '${_protocolTime(protocol.createdAt)} · '
-                  '${protocol.score.toStringAsFixed(1)}%',
-                  style: const TextStyle(
-                    color: AppTheme.graphiteSoft,
-                    fontSize: 12,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                _checkSummaryLine('Этап', 'Проверен'),
-                _checkSummaryLine(
-                  'AI-анализ',
-                  protocol.aiAnalysisPerformed
-                      ? protocol.aiVerdict.isEmpty
-                          ? 'выполнен'
-                          : protocol.aiVerdict
-                      : 'не выполнялся',
-                ),
-                if (colorStage != null)
-                  _checkSummaryLine('Цвет', colorStage.metric),
-                if (geometryStage != null)
-                  _checkSummaryLine('Геометрия', geometryStage.metric),
-                if (ocrStage != null) _checkSummaryLine('OCR', ocrStage.metric),
-                if (barcodeStage != null)
-                  _checkSummaryLine('Штрихкоды', barcodeStage.metric),
-                if (protocol.inspectionDecisionAt != null)
-                  _checkSummaryLine(
-                    'Статус',
-                    '$decisionLabel · '
-                        '${_protocolTime(protocol.inspectionDecisionAt!)}',
-                  ),
-                if (protocol.inspectionDecisionNote?.isNotEmpty == true)
-                  _checkSummaryLine(
-                    'Причина',
-                    protocol.inspectionDecisionNote!,
-                  ),
-              ],
+              ),
             ),
           ),
         ),
-      ),
+        if (expanded)
+          FutureBuilder<CheckProtocol?>(
+            key: ValueKey(expansionKey),
+            future: _expandedSampleProtocol,
+            builder: (context, snapshot) => _sampleLedgerDetails(
+              entry,
+              protocol ?? snapshot.data,
+              loading: snapshot.connectionState == ConnectionState.waiting,
+              loadFailed: snapshot.hasError,
+            ),
+          ),
+      ],
     );
   }
 
-  Future<void> _showServerCheckSummary(_SampleLedgerEntry entry) async {
-    final latest = entry.attempts.last;
-    final decisionLabel = _inspectionDecisionLabel(latest.decisionStatus);
-    final decisionColor = _inspectionDecisionColor(latest.decisionStatus);
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 22),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Образец №${entry.sampleNo}',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                  ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      const Text(
-                        'Проверен',
-                        style: TextStyle(
-                          color: Color(0xFFFFA253),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w900,
-                        ),
-                      ),
-                      if (decisionLabel.isNotEmpty)
-                        Text(
-                          decisionLabel,
-                          style: TextStyle(
-                            color: decisionColor,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w900,
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'ЭТАЛОН · ${_protocolTime(latest.attemptedAt)} · '
-                '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
-                style: const TextStyle(
-                  color: AppTheme.graphiteSoft,
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 14),
-              _checkSummaryLine('Этап', 'Проверен'),
-              _checkSummaryLine('Проверок', '${entry.attempts.length}'),
-              _checkSummaryLine('Исполнитель', latest.attemptedByName),
-              if (decisionLabel.isNotEmpty)
-                _checkSummaryLine('Статус', decisionLabel),
-              if (latest.decisionNote.isNotEmpty)
-                _checkSummaryLine('Причина', latest.decisionNote),
-            ],
+  Future<CheckProtocol?> _loadSampleProtocol(
+    ProductionInspectionHistoryItem attempt,
+  ) async {
+    final repository = widget.protocolCloudRepository;
+    final organizationId = widget.organizationAccess.organizationId;
+    if (repository is! OrganizationProtocolLookup ||
+        organizationId == null ||
+        attempt.protocolId.isEmpty ||
+        attempt.protocolOwnerUserId.isEmpty) {
+      return null;
+    }
+    return (repository as OrganizationProtocolLookup).findOrganizationProtocol(
+      organizationId: organizationId,
+      ownerUserId: attempt.protocolOwnerUserId,
+      protocolId: attempt.protocolId,
+    );
+  }
+
+  Widget _sampleLedgerDetails(
+    _SampleLedgerEntry entry,
+    CheckProtocol? protocol, {
+    required bool loading,
+    required bool loadFailed,
+  }) {
+    final attempt = entry.attempts.lastOrNull;
+    final decision = _inspectionDecisionLabel(_sampleLedgerDecision(entry));
+    final note = attempt?.decisionNote ?? protocol?.inspectionDecisionNote;
+    final decisionAt = protocol?.inspectionDecisionAt;
+    final jobNumber = attempt?.jobNumber ?? protocol?.jobNumber ?? '';
+    final customerName = attempt?.customerName ?? protocol?.customerName ?? '';
+    final ai = protocol == null
+        ? 'нет данных'
+        : protocol.aiAnalysisPerformed
+            ? (protocol.aiVerdict.isEmpty ? 'выполнен' : protocol.aiVerdict)
+            : 'не выполнялся';
+    return Container(
+      color: const Color(0xFFF2F6F7),
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Протокол проверки · Образец №${entry.sampleNo}',
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
           ),
-        ),
+          if (jobNumber.isNotEmpty) _checkSummaryLine('Работа', jobNumber),
+          if (customerName.isNotEmpty)
+            _checkSummaryLine('Заказчик', customerName),
+          _checkSummaryLine(
+              'Эталон',
+              protocol == null
+                  ? 'нет данных'
+                  : _protocolReferenceLabel(protocol)),
+          _checkSummaryLine(
+              'Время', _protocolTime(_sampleLedgerCreatedAt(entry))),
+          _checkSummaryLine(
+              'Сходство', '${_sampleLedgerScore(entry).toStringAsFixed(1)}%'),
+          _checkSummaryLine('AI-анализ', ai),
+          _checkSummaryLine(
+            'Статус',
+            decision.isEmpty
+                ? 'Проверен'
+                : decisionAt == null
+                    ? decision
+                    : '$decision · ${_protocolTime(decisionAt)}',
+          ),
+          if (attempt != null) ...[
+            _checkSummaryLine('Проверок', '${entry.attempts.length}'),
+            _checkSummaryLine('Исполнитель', attempt.attemptedByName),
+          ],
+          if (note != null && note.isNotEmpty)
+            _checkSummaryLine('Причина', note),
+          const SizedBox(height: 6),
+          if (protocol != null && protocol.stages.isNotEmpty)
+            _protocolStageTable(protocol.stages)
+          else
+            Text(
+              loading
+                  ? 'Загружаем таблицу результатов…'
+                  : loadFailed
+                      ? 'Не удалось загрузить таблицу результатов. Откройте строку повторно.'
+                      : 'Таблица результатов для этой проверки недоступна.',
+              style: const TextStyle(fontSize: 11),
+            ),
+        ],
       ),
     );
   }
@@ -5648,7 +5534,7 @@ class _CompareScreenState extends State<CompareScreen> {
   CheckProtocol _currentProtocolForSharing(CompareResult result) {
     return _currentProtocol ??
         CheckProtocol(
-          id: 'current-${DateTime.now().millisecondsSinceEpoch}',
+          id: 'current-$_sampleNo',
           createdAt: DateTime.now(),
           ownerUserId: widget.historyOwnerId,
           organizationId: widget.organizationAccess.organizationId ?? '',
@@ -5737,204 +5623,6 @@ class _CompareScreenState extends State<CompareScreen> {
             icon: const Icon(Icons.copy_rounded, size: 17),
             label: const Text('Копировать'),
           ),
-        ],
-      ),
-    );
-  }
-
-  Widget _personalProtocolCard(CheckProtocol protocol) {
-    final text = PersonalProtocolFormatter.format(protocol);
-    return Container(
-      key: const ValueKey('personal-short-protocol'),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF7FAFC),
-        border: Border.all(color: AppTheme.border),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'Краткий протокол',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
-                ),
-              ),
-              TextButton.icon(
-                onPressed: () => _copyPersonalProtocol(text),
-                icon: const Icon(Icons.copy_rounded, size: 16),
-                label: const Text('Копировать'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          SelectableText(
-            text,
-            style: const TextStyle(fontSize: 12, height: 1.45),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _checkProtocolListPanel() {
-    if (widget.organizationAccess.organizationId == null) {
-      final current = _result;
-      if (current == null) return const SizedBox.shrink();
-      return _personalProtocolCard(_currentProtocolForSharing(current));
-    }
-    if (!widget.showStoredHistory) {
-      final current = _result;
-      if (current == null) return const SizedBox.shrink();
-      return _checkProtocolTable(
-        title: 'Текущая проверка',
-        stages: _checkProtocolStages(current),
-      );
-    }
-    return ValueListenableBuilder<List<CheckProtocol>>(
-      valueListenable: CheckHistoryService.checks,
-      builder: (context, protocols, _) {
-        final scopedProtocols = CheckHistoryService.forScope(
-          ownerUserId: widget.historyOwnerId,
-          organizationId: widget.organizationAccess.organizationId,
-        );
-        final list = scopedProtocols
-            .where(
-              (p) =>
-                  _activeReferenceId == null ||
-                  p.referenceId == _activeReferenceId ||
-                  p.referenceLabel == _savedRefLabel,
-            )
-            .toList();
-        if (list.isEmpty && _result != null) {
-          return _checkProtocolTable(
-            title: 'Протокол проверки',
-            stages: _checkProtocolStages(_result!),
-          );
-        }
-        return Container(
-          decoration: BoxDecoration(
-            color: const Color(0xFFF8FAFC),
-            border: Border.all(color: AppTheme.border),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                color: AppTheme.blueDark,
-                child: const Text(
-                  'Протокол проверки',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ),
-              ...list.asMap().entries.map((entry) {
-                final i = entry.key;
-                final p = entry.value;
-                final jobLabel = p.jobNumber.isEmpty
-                    ? 'Работа не задана'
-                    : 'Работа ${p.jobNumber}';
-                final customerLabel = p.customerName.isEmpty
-                    ? ''
-                    : p.customerConfirmed
-                        ? ' · ${p.customerName}'
-                        : ' · ${p.customerName} (не подтверждён)';
-                final imageId = p.sampleImageId.isEmpty
-                    ? '-'
-                    : _shortLabId(p.sampleImageId);
-                final aiLabel = p.aiAnalysisPerformed
-                    ? 'AI: да${p.aiVerdict.isEmpty ? '' : ' · ${p.aiVerdict}'}'
-                    : 'AI: нет';
-                return ExpansionTile(
-                  initiallyExpanded: i == 0,
-                  tilePadding: const EdgeInsets.symmetric(horizontal: 10),
-                  childrenPadding: EdgeInsets.zero,
-                  title: Text(
-                    '$jobLabel$customerLabel · Образец №${p.sampleNo}',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  subtitle: Text(
-                    'Эталон: ${p.referenceLabel} · $aiLabel · '
-                    'файл $imageId · ${p.verdict} · ${p.score.toStringAsFixed(1)}%',
-                    style: const TextStyle(fontSize: 10),
-                  ),
-                  trailing: SimBadge(value: p.score, fontSize: 10),
-                  children: [_protocolStageTable(p.stages)],
-                );
-              }),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _checkProtocolTable({
-    required String title,
-    required List<CheckProtocolStage> stages,
-  }) {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFFF8FAFC),
-        border: Border.all(color: AppTheme.border),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            color: AppTheme.blueDark,
-            child: Text(
-              title,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-          Container(
-            color: AppTheme.silver,
-            child: Row(
-              children: [
-                _protocolCell('Этап', flex: 3, bold: true),
-                _protocolCell('Статус', flex: 2, bold: true),
-                _protocolCell('Метрика', flex: 3, bold: true),
-                _protocolCell('Комментарий', flex: 5, bold: true),
-              ],
-            ),
-          ),
-          ...stages.asMap().entries.map((entry) {
-            final i = entry.key;
-            final stage = entry.value;
-            return Container(
-              color: i.isEven ? Colors.white : const Color(0xFFF5F8FB),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _protocolCell(stage.name, flex: 3),
-                  _protocolCell(stage.status, flex: 2),
-                  _protocolCell(stage.metric, flex: 3),
-                  _protocolCell(stage.comment, flex: 5),
-                ],
-              ),
-            );
-          }),
         ],
       ),
     );
@@ -6595,17 +6283,6 @@ class _CompareScreenState extends State<CompareScreen> {
               const SizedBox(height: 8),
               _compareProgressPanel(compact: true),
             ],
-            if (r != null ||
-                (widget.showStoredHistory &&
-                    _scopedCheckHistory.any(
-                      (protocol) =>
-                          _activeReferenceId == null ||
-                          protocol.referenceId == _activeReferenceId ||
-                          protocol.referenceLabel == _savedRefLabel,
-                    ))) ...[
-              const SizedBox(height: 8),
-              _checkProtocolListPanel(),
-            ],
           ],
         ),
       ),
@@ -6907,7 +6584,7 @@ class _CompareScreenState extends State<CompareScreen> {
         : aiPerformed
             ? 'выполнен${aiVerdict.isEmpty ? '' : ' · $aiVerdict'}'
             : 'не выполнялся';
-    return _inspectorSection('Протокол проверки', [
+    return _inspectorSection('Работа и образец', [
       _jobInfoTile(
         'Работа',
         hasJob ? _currentJobNumber : 'не задана',

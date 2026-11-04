@@ -38,3 +38,11 @@ abstract interface class ProtocolCloudRepository {
 
   Future<Uint8List?> loadPreview(CloudProtocolRecord record);
 }
+
+abstract interface class OrganizationProtocolLookup {
+  Future<CheckProtocol?> findOrganizationProtocol({
+    required String organizationId,
+    required String ownerUserId,
+    required String protocolId,
+  });
+}
