@@ -49,7 +49,8 @@ void main() {
 
     final scrollbar = find.byType(Scrollbar);
     final parameters = find.byKey(const ValueKey('active-parameter-0'));
-    final statusOrigin = tester.getTopLeft(status);
+    final statusOffset =
+        tester.getTopLeft(status) - tester.getTopLeft(primaryAction);
     final parametersOrigin = tester.getTopLeft(parameters);
     expect(tester.getBottomLeft(scrollbar).dy, lessThan(parametersOrigin.dy));
 
@@ -58,7 +59,10 @@ void main() {
     scrollController.jumpTo(scrollController.position.maxScrollExtent);
     await tester.pumpAndSettle();
 
-    expect(tester.getTopLeft(status), statusOrigin);
+    expect(
+      tester.getTopLeft(status) - tester.getTopLeft(primaryAction),
+      statusOffset,
+    );
     expect(tester.getTopLeft(parameters), parametersOrigin);
     expect(tester.takeException(), isNull);
   });
@@ -352,16 +356,20 @@ void main() {
     await tester.tap(sample);
     await tester.pumpAndSettle();
 
-    final protocol = find.text('Протокол проверки · Образец №9');
-    expect(protocol, findsOneWidget);
-    expect(tester.getTopLeft(protocol).dy,
+    final metric = find.text('ΔE для protocol-8');
+    expect(metric, findsOneWidget);
+    expect(tester.getTopLeft(metric).dy,
         greaterThan(tester.getBottomLeft(sample).dy));
-    expect(find.text('ΔE для protocol-8'), findsOneWidget);
+    final row = find.ancestor(of: sample, matching: find.byType(InkWell)).first;
+    expect(
+        find.descendant(of: row, matching: find.text('90.0%')), findsOneWidget);
+    expect(
+        find.descendant(of: row, matching: find.text('Маша')), findsOneWidget);
     expect(find.byType(BottomSheet), findsNothing);
 
     await tester.tap(sample);
     await tester.pumpAndSettle();
-    expect(protocol, findsNothing);
+    expect(metric, findsNothing);
 
     await tester.tap(find.byTooltip('Ещё'));
     await tester.pumpAndSettle();
