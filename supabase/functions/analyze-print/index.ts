@@ -1,4 +1,4 @@
-import Anthropic from "npm:@anthropic-ai/sdk@0.27.0";
+import Anthropic, { toFile } from "npm:@anthropic-ai/sdk@0.133.0";
 
 const SYSTEM_PROMPT = `Ты эксперт по контролю качества печати.
 Тебе передают два изображения:
@@ -8,7 +8,8 @@ const SYSTEM_PROMPT = `Ты эксперт по контролю качеств�
 Твоя задача — проанализировать качество печати и найти отличия.
 Отвечай ТОЛЬКО валидным JSON без markdown-блоков.`;
 
-const USER_PROMPT = `Сравни эти два изображения. Первое — цифровой оригинал, второе — фото распечатки.
+const USER_PROMPT =
+  `Сравни эти два изображения. Первое — цифровой оригинал, второе — фото распечатки.
 
 Верни JSON строго в таком формате:
 {
@@ -30,81 +31,199 @@ const USER_PROMPT = `Сравни эти два изображения. Перв
 
 Если печать качественная и проблем нет — issues должен быть пустым массивом.`;
 
+const CORS_HEADERS = { "Access-Control-Allow-Origin": "*" };
+
+const IMAGE_EXTENSIONS = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+} as const;
+type ImageMediaType = keyof typeof IMAGE_EXTENSIONS;
+
+function decodeImage(data: unknown, mediaType: unknown, name: string) {
+  const type = mediaType ?? "image/jpeg";
+  if (
+    typeof data !== "string" || !data ||
+    typeof type !== "string" || !Object.hasOwn(IMAGE_EXTENSIONS, type)
+  ) {
+    throw new Error("Нужны два изображения JPEG, PNG, GIF или WebP");
+  }
+  const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+  return {
+    bytes,
+    type,
+    filename: `${name}.${IMAGE_EXTENSIONS[type as ImageMediaType]}`,
+  };
+}
+
+async function analyzeWithAgent(
+  ref: ReturnType<typeof decodeImage>,
+  cmp: ReturnType<typeof decodeImage>,
+  requestSignal: AbortSignal,
+): Promise<string> {
+  const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
+  const agentId = Deno.env.get("AGENT_ID");
+  const environmentId = Deno.env.get("ENV_ID");
+  if (!apiKey || !agentId || !environmentId) {
+    throw new Error("Не настроены ANTHROPIC_API_KEY, AGENT_ID или ENV_ID");
+  }
+
+  const client = new Anthropic({ apiKey, maxRetries: 0 });
+  const controller = new AbortController();
+  const options = {
+    signal: AbortSignal.any([
+      requestSignal,
+      controller.signal,
+      AbortSignal.timeout(110_000),
+    ]),
+  };
+  const fileIds: string[] = [];
+  let sessionId: string | undefined;
+
+  try {
+    for (const image of [ref, cmp]) {
+      const uploaded = await client.beta.files.upload({
+        file: await toFile(image.bytes, image.filename, { type: image.type }),
+      }, options);
+      fileIds.push(uploaded.id);
+    }
+    const [refId, cmpId] = fileIds;
+    const session = await client.beta.sessions.create({
+      agent: agentId,
+      environment_id: environmentId,
+      resources: [
+        { type: "file", file_id: refId, mount_path: `/${ref.filename}` },
+        { type: "file", file_id: cmpId, mount_path: `/${cmp.filename}` },
+      ],
+    }, options);
+    sessionId = session.id;
+
+    const stream = await client.beta.sessions.events.stream(
+      sessionId,
+      {},
+      options,
+    );
+    await client.beta.sessions.events.send(sessionId, {
+      events: [{
+        type: "user.message",
+        content: [
+          { type: "image", source: { type: "file", file_id: refId } },
+          { type: "image", source: { type: "file", file_id: cmpId } },
+          {
+            type: "text",
+            text: `${SYSTEM_PROMPT}
+
+Эталон: /mnt/session/uploads/${ref.filename}.
+Фото оттиска: /mnt/session/uploads/${cmp.filename}.
+
+${USER_PROMPT}`,
+          },
+        ],
+      }],
+    }, options);
+
+    let lastMessage = "";
+    for await (const event of stream) {
+      if (event.type === "agent.message") {
+        const text = event.content
+          .flatMap((block) => block.type === "text" ? [block.text] : [])
+          .join("");
+        if (text.trim()) lastMessage = text;
+      }
+      if (event.type === "session.error") {
+        throw new Error("Ошибка сессии агента");
+      }
+      if (event.type === "session.status_idle") {
+        if (event.stop_reason.type !== "end_turn" || !lastMessage) {
+          throw new Error("Агент не завершил анализ");
+        }
+        return lastMessage;
+      }
+    }
+    throw new Error("Поток агента закрылся до завершения анализа");
+  } finally {
+    controller.abort();
+    const cleanup = { timeout: 4_000 };
+    if (sessionId) {
+      try {
+        await client.beta.sessions.delete(sessionId, {}, cleanup);
+      } catch {
+        console.warn("analyze-print: не удалось удалить сессию агента");
+      }
+    }
+    const deleted = await Promise.allSettled(
+      fileIds.map((id) => client.beta.files.delete(id, {}, cleanup)),
+    );
+    if (deleted.some((result) => result.status === "rejected")) {
+      console.warn("analyze-print: не удалось удалить загруженные изображения");
+    }
+  }
+}
+
+function parseAnalysis(raw: string) {
+  const fenced = raw.trim().match(/^```(?:json)?\s*([\s\S]*?)```$/i);
+  const analysis = JSON.parse(fenced?.[1] ?? raw);
+  if (
+    !analysis ||
+    typeof analysis.verdict !== "string" ||
+    typeof analysis.score !== "number" ||
+    analysis.score < 0 || analysis.score > 100 ||
+    typeof analysis.summary !== "string" ||
+    !Array.isArray(analysis.issues) ||
+    !analysis.issues.every((issue: unknown) =>
+      issue !== null && typeof issue === "object" &&
+      ["type", "severity", "location", "description"].every((key) =>
+        typeof (issue as Record<string, unknown>)[key] === "string"
+      )
+    ) ||
+    !Array.isArray(analysis.recommendations) ||
+    !analysis.recommendations.every((value: unknown) =>
+      typeof value === "string"
+    )
+  ) {
+    throw new Error("Агент вернул неполный результат анализа");
+  }
+  return analysis;
+}
+
 Deno.serve(async (req: Request) => {
-  // CORS — supabase-js добавляет apikey и x-client-info к каждому вызову
-  // functions.invoke(), их нужно явно разрешить, иначе браузер блокирует
-  // запрос на этапе preflight (выглядит как "Failed to fetch").
   if (req.method === "OPTIONS") {
     return new Response(null, {
       headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+        ...CORS_HEADERS,
+        "Access-Control-Allow-Headers":
+          "authorization, x-client-info, apikey, content-type",
       },
     });
   }
 
+  let ref, cmp;
   try {
-    const { refImage, cmpImage, refMediaType, cmpMediaType } =
-      await req.json();
-
-    if (!refImage || !cmpImage) {
-      return Response.json({ error: "Нужны оба изображения" }, { status: 400 });
-    }
-
-    const client = new Anthropic({
-      apiKey: Deno.env.get("ANTHROPIC_API_KEY"),
-    });
-
-    const message = await client.messages.create({
-      model: "claude-sonnet-4-6",
-      max_tokens: 1024,
-      system: SYSTEM_PROMPT,
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "image",
-              source: {
-                type: "base64",
-                media_type: refMediaType ?? "image/jpeg",
-                data: refImage,
-              },
-            },
-            {
-              type: "image",
-              source: {
-                type: "base64",
-                media_type: cmpMediaType ?? "image/jpeg",
-                data: cmpImage,
-              },
-            },
-            { type: "text", text: USER_PROMPT },
-          ],
-        },
-      ],
-    });
-
-    const raw = message.content[0].type === "text" ? message.content[0].text : "";
-
-    // Парсим JSON из ответа
-    let analysis;
-    try {
-      analysis = JSON.parse(raw);
-    } catch {
-      // Иногда Claude оборачивает в ```json — чистим
-      const match = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-      analysis = match ? JSON.parse(match[1]) : { summary: raw, issues: [] };
-    }
-
+    const { refImage, cmpImage, refMediaType, cmpMediaType } = await req.json();
+    ref = decodeImage(refImage, refMediaType, "reference");
+    cmp = decodeImage(cmpImage, cmpMediaType, "print_photo");
+  } catch {
     return Response.json(
-      { analysis },
-      { headers: { "Access-Control-Allow-Origin": "*" } }
+      { error: "Нужны два корректных изображения JPEG, PNG, GIF или WebP" },
+      { status: 400, headers: CORS_HEADERS },
     );
-  } catch (e) {
+  }
+
+  try {
+    const raw = await analyzeWithAgent(ref, cmp, req.signal);
+    return Response.json({ analysis: parseAnalysis(raw) }, {
+      headers: CORS_HEADERS,
+    });
+  } catch (error) {
+    // Provider errors can include request context. Keep it out of the response.
+    console.error(
+      "analyze-print: ошибка анализа",
+      error instanceof Anthropic.APIError ? error.status : undefined,
+    );
     return Response.json(
-      { error: String(e) },
-      { status: 500, headers: { "Access-Control-Allow-Origin": "*" } }
+      { error: "Не удалось получить результат анализа от агента" },
+      { status: 502, headers: CORS_HEADERS },
     );
   }
 });
