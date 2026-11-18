@@ -1,3 +1,4 @@
+export 'domain/ai_analysis.dart';
 export 'domain/check_protocol.dart';
 export 'domain/personal_protocol_formatter.dart';
 export 'domain/protocol_cloud_repository.dart';

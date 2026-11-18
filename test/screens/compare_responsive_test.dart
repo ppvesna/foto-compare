@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -375,6 +376,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(metric, findsNothing);
 
+    final aiCell = find.byTooltip('AI-отчёт · образец №9');
+    await tester.ensureVisible(aiCell);
+    await tester.tap(aiCell);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sample-ai-report')), findsOneWidget);
+    expect(find.text('На оттиске видна полоса.'), findsOneWidget);
+    expect(find.text('Проверить подачу краски.'), findsOneWidget);
+    expect(metric, findsNothing);
+
+    await tester.tap(aiCell);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sample-ai-report')), findsNothing);
+
     await tester.tap(find.byTooltip('Ещё'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Данные и параметры'));
@@ -384,15 +398,24 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  for (final role in [OrganizationRole.employee, OrganizationRole.admin]) {
-    testWidgets('${role.name} can change only its sample decision',
+  for (final (role, status, repeated, action) in [
+    (OrganizationRole.employee, 'checking', false, 'Допустить'),
+    (OrganizationRole.employee, 'checking', false, 'Заблокировать'),
+    (OrganizationRole.employee, 'blocked', false, null),
+    (OrganizationRole.employee, 'approved', false, null),
+    (OrganizationRole.employee, 'blocked', true, 'Допустить'),
+    (OrganizationRole.admin, 'checking', false, null),
+  ]) {
+    testWidgets('${role.name}: $status, retry=$repeated, action=$action',
         (tester) async {
       await tester.binding.setSurfaceSize(const Size(1100, 700));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       SharedPreferences.setMockInitialValues({});
-      final approve = role == OrganizationRole.admin;
+      final repository = _SampleProtocolRepository();
+      final approve = action == 'Допустить';
       final workflow = _NineSampleWorkflowService(
-        latestStatus: approve ? 'blocked' : 'approved',
+        latestStatus: status,
+        recheckedAfterBlock: repeated,
       );
       await tester.pumpWidget(
         MaterialApp(
@@ -402,6 +425,9 @@ void main() {
               organizationAccess: OrganizationAccess.forRole(
                 organizationId: 'organization-1',
                 role: role,
+                functions: const {
+                  OrganizationMemberFunction.inspectionSpecialist
+                },
               ),
               initialJob: const ProductionJobContext(
                 jobId: 'job-1',
@@ -411,6 +437,7 @@ void main() {
                 customerConfirmed: true,
               ),
               productionWorkflowService: workflow,
+              protocolCloudRepository: repository,
             ),
           ),
         ),
@@ -422,21 +449,54 @@ void main() {
       final sample = find.text('№9');
       final row =
           find.ancestor(of: sample, matching: find.byType(InkWell)).first;
-      final action = approve ? 'Допустить' : 'Заблокировать';
-      final button = find.descendant(of: row, matching: find.byTooltip(action));
-      expect(button, findsOneWidget);
-      expect(
-        find.descendant(
-          of: row,
-          matching: find.byTooltip(approve ? 'Заблокировать' : 'Допустить'),
-        ),
-        findsNothing,
+      final decisionTooltip =
+          status == 'checking' ? 'Назначить решение' : 'Допустить';
+      final button = find.descendant(
+        of: row,
+        matching: find.byTooltip(decisionTooltip),
       );
+      expect(find.text('№10'), findsNothing);
+      if (action == null) {
+        expect(button, findsNothing);
+        if (role == OrganizationRole.employee) {
+          final stage = find.byTooltip('Проверен · образец №9');
+          await tester.ensureVisible(stage);
+          await tester.tap(stage);
+          await tester.pumpAndSettle();
+          expect(repository.requestedSource, isNull);
+          await tester.tap(find.text('Проверить ещё раз'));
+          await tester.pumpAndSettle();
+          expect(repository.requestedSource,
+              ('organization-1', 'job-1', 'employee-1', 'protocol-8'));
+          expect(find.text('Использовать эталон и загрузить образец'),
+              findsOneWidget);
+          expect(
+              find.byKey(const ValueKey('sample-check-ledger')), findsNothing);
+
+          final referenceMenu =
+              find.byKey(const ValueKey('workspace-mode-reference-menu'));
+          await tester.tap(referenceMenu);
+          await tester.pumpAndSettle();
+          expect(find.text('Другой эталон'), findsOneWidget);
+          await tester.tap(find.text('Другой эталон'));
+          await tester.pumpAndSettle();
+          expect(find.text('Открыть файл'), findsOneWidget);
+        }
+        return;
+      }
+
+      expect(button, findsOneWidget);
       await tester.ensureVisible(button);
       await tester.tap(button);
       await tester.pumpAndSettle();
+      if (status == 'checking') {
+        expect(find.text('Допустить'), findsOneWidget);
+        expect(find.text('Заблокировать'), findsOneWidget);
+        await tester.tap(find.text(action));
+        await tester.pumpAndSettle();
+      }
       expect(workflow.changedAttempt, isNull);
-      expect(workflow.latestStatus, approve ? 'blocked' : 'approved');
+      expect(workflow.latestStatus, status);
       if (!approve) {
         await tester.enterText(find.byType(TextField), 'Дефект печати');
       }
@@ -447,7 +507,7 @@ void main() {
       ));
       await tester.pumpAndSettle();
 
-      expect(workflow.changedAttempt, 'attempt-8');
+      expect(workflow.changedAttempt, repeated ? 'attempt-9' : 'attempt-8');
       expect(workflow.latestStatus, approve ? 'approved' : 'blocked');
       expect(workflow.latestNote, approve ? '' : 'Дефект печати');
       expect(
@@ -458,6 +518,12 @@ void main() {
               )),
           findsOneWidget);
       expect(button, findsNothing);
+      if (repeated) {
+        await tester.ensureVisible(sample);
+        await tester.tap(sample);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Попытка №1'), findsOneWidget);
+      }
     });
   }
 
@@ -1011,7 +1077,22 @@ void main() {
 }
 
 class _SampleProtocolRepository extends MockProtocolCloudRepository
-    implements OrganizationProtocolLookup {
+    implements OrganizationProtocolLookup, OrganizationProtocolReference {
+  (String, String, String, String)? requestedSource;
+
+  @override
+  Future<Uint8List?> loadOrganizationReference({
+    required String organizationId,
+    required String jobId,
+    required String ownerUserId,
+    required String protocolId,
+  }) async {
+    requestedSource = (organizationId, jobId, ownerUserId, protocolId);
+    return base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    );
+  }
+
   @override
   Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
     required String organizationId,
@@ -1020,7 +1101,7 @@ class _SampleProtocolRepository extends MockProtocolCloudRepository
     if (organizationId != 'organization-1') return const {};
     return {
       for (final protocolId in protocolIds)
-        ('employee-1', protocolId): CheckProtocol(
+        ('employee-1', protocolId): CheckProtocol.fromJson(CheckProtocol(
           id: protocolId,
           createdAt: DateTime.utc(2026, 11, 2, 10, 8),
           score: 90,
@@ -1031,6 +1112,15 @@ class _SampleProtocolRepository extends MockProtocolCloudRepository
           labMatch: null,
           aiAnalysisPerformed: protocolId == 'protocol-8',
           aiVerdict: protocolId == 'protocol-8' ? 'AI: расхождений нет' : '',
+          aiReport: protocolId == 'protocol-8'
+              ? const AiAnalysis(
+                  verdict: 'AI: расхождений нет',
+                  score: 90,
+                  summary: 'На оттиске видна полоса.',
+                  issues: [],
+                  recommendations: ['Проверить подачу краски.'],
+                )
+              : null,
           stages: [
             CheckProtocolStage(
               name: 'Цвет',
@@ -1039,13 +1129,18 @@ class _SampleProtocolRepository extends MockProtocolCloudRepository
               comment: '',
             ),
           ],
-        ),
+        ).toJson()),
     };
   }
 }
 
 class _NineSampleWorkflowService implements ProductionWorkflowService {
-  _NineSampleWorkflowService({this.latestStatus = 'approved'});
+  _NineSampleWorkflowService({
+    this.latestStatus = 'approved',
+    this.recheckedAfterBlock = false,
+  });
+
+  final bool recheckedAfterBlock;
 
   String latestStatus;
   String latestNote = '';
@@ -1071,7 +1166,7 @@ class _NineSampleWorkflowService implements ProductionWorkflowService {
     int limit = 100,
   }) async {
     return List.generate(
-      9,
+      recheckedAfterBlock ? 10 : 9,
       (index) => ProductionInspectionHistoryItem(
         attemptId: 'attempt-$index',
         jobId: 'job-1',
@@ -1080,16 +1175,18 @@ class _NineSampleWorkflowService implements ProductionWorkflowService {
         batchNumber: 1,
         unitNumber: 1,
         unitType: ProductionUnitType.stack,
-        inspectionNumber: index + 1,
-        attemptNumber: 1,
+        inspectionNumber: index == 9 ? 9 : index + 1,
+        attemptNumber: index == 9 ? 2 : 1,
+        sampleNumber: index == 9 ? 9 : index + 1,
+        recheckedAfterBlock: index == 9 && latestStatus == 'blocked',
         protocolOwnerUserId: 'employee-1',
         protocolId: 'protocol-$index',
         score: 90,
         attemptedByUserId: 'employee-1',
         attemptedByName: 'Маша',
         attemptedAt: DateTime.utc(2026, 11, 2, 10, index),
-        decisionStatus: index == 8 ? latestStatus : 'approved',
-        decisionNote: index == 8 ? latestNote : '',
+        decisionStatus: index >= 8 ? latestStatus : 'approved',
+        decisionNote: index >= 8 ? latestNote : '',
       ),
     );
   }

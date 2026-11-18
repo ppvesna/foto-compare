@@ -1051,22 +1051,22 @@ class _WorksScreenState extends State<WorksScreen> {
     final chronological = grouped.values.toList()
       ..forEach(
         (attempts) => attempts.sort(
-          (a, b) => a.attemptedAt.compareTo(b.attemptedAt),
+          (a, b) => a.attemptNumber.compareTo(b.attemptNumber),
         ),
       )
       ..sort(
         (a, b) => a.first.attemptedAt.compareTo(b.first.attemptedAt),
       );
-    return chronological.indexed
+    final samples = chronological.indexed
         .map(
           (entry) => (
-            number: entry.$1 + 1,
+            number: entry.$2.last.sampleNumber ?? entry.$1 + 1,
             attempts: entry.$2,
           ),
         )
-        .toList(growable: false)
-        .reversed
         .toList(growable: false);
+    samples.sort((a, b) => b.number.compareTo(a.number));
+    return samples;
   }
 
   Widget _sampleHistoryTile(

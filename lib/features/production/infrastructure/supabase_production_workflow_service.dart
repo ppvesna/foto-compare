@@ -137,14 +137,20 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
     String search = '',
     int limit = 100,
   }) async {
-    final response = await client.rpc(
-      'list_production_inspection_history_v1',
-      params: {
-        'target_organization': organizationId,
-        'search_text': search.trim(),
-        'result_limit': limit,
-      },
-    );
+    final params = {
+      'target_organization': organizationId,
+      'search_text': search.trim(),
+      'result_limit': limit,
+    };
+    Object? response;
+    try {
+      response = await client.rpc('list_production_inspection_history_v2',
+          params: params);
+    } on PostgrestException catch (error) {
+      if (error.code != 'PGRST202') rethrow;
+      response = await client.rpc('list_production_inspection_history_v1',
+          params: params);
+    }
     return (response as List? ?? const []).map((item) {
       final row = Map<String, dynamic>.from(item as Map);
       return ProductionInspectionHistoryItem(
@@ -157,6 +163,8 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
         unitType: ProductionUnitType.fromWire(row['unit_type'] as String?),
         inspectionNumber: (row['inspection_no'] as num?)?.toInt() ?? 1,
         attemptNumber: (row['attempt_no'] as num?)?.toInt() ?? 1,
+        sampleNumber: (row['sample_no'] as num?)?.toInt(),
+        recheckedAfterBlock: row['rechecked_after_block'] == true,
         protocolOwnerUserId: row['protocol_owner_user_id'] as String? ?? '',
         protocolId: row['protocol_id'] as String? ?? '',
         score: (row['score'] as num?)?.toDouble() ?? 0,
@@ -219,6 +227,23 @@ class SupabaseProductionWorkflowService implements ProductionWorkflowService {
       'record_production_sample_v1',
       params: {
         'target_unit': unitId,
+        'target_protocol_id': protocolId,
+        'target_score': score,
+      },
+    );
+    return response as String;
+  }
+
+  @override
+  Future<String> recordInspectionRetry({
+    required String attemptId,
+    required String protocolId,
+    required double score,
+  }) async {
+    final response = await client.rpc(
+      'record_production_sample_retry_v1',
+      params: {
+        'target_attempt': attemptId,
         'target_protocol_id': protocolId,
         'target_score': score,
       },

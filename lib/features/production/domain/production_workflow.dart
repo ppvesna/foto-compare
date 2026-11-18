@@ -218,6 +218,8 @@ class ProductionInspectionHistoryItem {
   final ProductionUnitType unitType;
   final int inspectionNumber;
   final int attemptNumber;
+  final int? sampleNumber;
+  final bool recheckedAfterBlock;
   final String protocolOwnerUserId;
   final String protocolId;
   final double score;
@@ -237,6 +239,8 @@ class ProductionInspectionHistoryItem {
     required this.unitType,
     required this.inspectionNumber,
     required this.attemptNumber,
+    this.sampleNumber,
+    this.recheckedAfterBlock = false,
     required this.protocolOwnerUserId,
     required this.protocolId,
     required this.score,
@@ -425,6 +429,12 @@ abstract interface class ProductionWorkflowService {
 
   Future<String> recordInspectionAttempt({
     required String unitId,
+    required String protocolId,
+    required double score,
+  });
+
+  Future<String> recordInspectionRetry({
+    required String attemptId,
     required String protocolId,
     required double score,
   });

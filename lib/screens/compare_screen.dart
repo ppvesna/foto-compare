@@ -263,7 +263,10 @@ class _CompareScreenState extends State<CompareScreen> {
   int? _activeProtocolSampleNo;
   CheckProtocol? _currentProtocol;
   Future<void> _cloudProtocolSyncQueue = Future<void>.value();
+  _SampleLedgerEntry? _repeatSample;
+  bool get _isRepeatingSample => _repeatSample != null;
   String? _expandedSampleKey;
+  bool _expandedSampleShowsAi = false;
   Map<(String, String), CheckProtocol> _serverSampleProtocols = const {};
   int _inspectionHistoryRequest = 0;
   final _sampleLedgerHorizontalScroll = ScrollController();
@@ -345,6 +348,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (oldWidget.initialJob?.jobId != widget.initialJob?.jobId) {
       setState(() {
         _applyInitialJob(widget.initialJob);
+        _repeatSample = null;
         _referenceRestorePending = widget.initialJob != null;
         _workspaceView = _WorkspaceView.reference;
         _refImg = null;
@@ -429,8 +433,13 @@ class _CompareScreenState extends State<CompareScreen> {
           for (final item in jobHistory)
             if (item.protocolId.isNotEmpty) item.protocolId: item,
         };
-        _serverSampleCount = sampleKeys.length;
-        if (_activeProtocolId == null && _result == null) {
+        _serverSampleCount = jobHistory.fold(
+          sampleKeys.length,
+          (count, attempt) => max(count, attempt.sampleNumber ?? 0),
+        );
+        if (_activeProtocolId == null &&
+            _result == null &&
+            _repeatSample == null) {
           _sampleNo = _nextSampleNumberFor(minValue: _sampleNo);
         }
       });
@@ -667,7 +676,7 @@ class _CompareScreenState extends State<CompareScreen> {
     bool resetSample = false,
   }) async {
     try {
-      await ReferenceStorage.setActive(item.id);
+      if (!_isRepeatingSample) await ReferenceStorage.setActive(item.id);
     } catch (error, stackTrace) {
       debugPrint('Reference active cache failed: $error\n$stackTrace');
     }
@@ -714,7 +723,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _tempCmpPts = [];
       _clearComputedResultState();
       _referenceReplacementBackup = null;
-      _sampleNo = _nextSampleNumberFor();
+      _sampleNo = _repeatSample?.sampleNo ?? _nextSampleNumberFor();
     });
     if (showMessage) {
       xpDlg(
@@ -739,6 +748,7 @@ class _CompareScreenState extends State<CompareScreen> {
   // ── Калибровка: пошаговая расстановка точек прямо на панелях ───────────
   Future<void> _startCalibration() async {
     if (_refImg == null || _cmpImg == null) return;
+    if (widget.inspectionUnit != null && _result != null) return;
     Size? refSize = _refImgSize;
     Size? cmpSize = _cmpImgSize;
     refSize ??= await _readImageSize(_refImg!);
@@ -965,7 +975,7 @@ class _CompareScreenState extends State<CompareScreen> {
       alignment: null,
       createdAt: _layoutProfile?.createdAt ?? DateTime.now(),
     );
-    await LayoutProfileStorage.save(profile);
+    if (!_isRepeatingSample) await LayoutProfileStorage.save(profile);
     if (!mounted) return false;
     setState(() {
       _layoutProfile = profile;
@@ -977,6 +987,7 @@ class _CompareScreenState extends State<CompareScreen> {
     // The cropped reference is saved before calibration. Once the operator
     // confirms its points, enrich that same reference instead of leaving the
     // library entry permanently marked as having no saved points.
+    if (_isRepeatingSample) return true;
     return _saveCurrentReference();
   }
 
@@ -1114,7 +1125,7 @@ class _CompareScreenState extends State<CompareScreen> {
         ),
         createdAt: _layoutProfile?.createdAt ?? DateTime.now(),
       );
-      await LayoutProfileStorage.save(profile);
+      if (!_isRepeatingSample) await LayoutProfileStorage.save(profile);
       if (!mounted) return;
       setState(() {
         _layoutProfile = profile;
@@ -1431,24 +1442,27 @@ class _CompareScreenState extends State<CompareScreen> {
     }
   }
 
-  // ── AI анализ через Claude Vision ─────────────────
+  // ── AI-анализ образца ─────────────────
   Future<void> _runAiAnalysis() async {
+    if (_aiLoading || _comparing || _result == null) return;
     if (!_allows(ProductCapability.aiAnalysis)) {
       _showPlanRequired('AI-анализ');
       return;
     }
     final ref = _refAligned ?? _refImg;
     final cmp = _cmpAligned ?? _cmpImg;
-    if (ref == null || cmp == null) return;
+    final protocolId = _activeProtocolId;
+    if (ref == null || cmp == null || protocolId == null) return;
     setState(() => _aiLoading = true);
     try {
       final analysis = await AiCompareService.analyze(ref, cmp);
-      if (mounted) {
-        setState(() => _aiResult = analysis);
-        await _saveCheckResult();
-      }
+      if (!mounted || _activeProtocolId != protocolId) return;
+      setState(() => _aiResult = analysis);
+      await _saveCheckResult();
     } catch (e) {
-      if (mounted) xpDlg(context, 'Ошибка AI', e.toString());
+      if (mounted && _activeProtocolId == protocolId) {
+        xpDlg(context, 'Ошибка AI', e.toString());
+      }
     } finally {
       if (mounted) setState(() => _aiLoading = false);
     }
@@ -1601,7 +1615,25 @@ class _CompareScreenState extends State<CompareScreen> {
     return max(minValue, maxNo + 1);
   }
 
+  bool get _isInspectionSpecialist =>
+      widget.organizationAccess.role == OrganizationRole.employee &&
+      widget.organizationAccess.functions.contains(
+        OrganizationMemberFunction.inspectionSpecialist,
+      );
+
+  bool get _canStartNextSample =>
+      !_comparing &&
+      !_exactDeltaEComputing &&
+      !_aiLoading &&
+      !_productionDecisionBusy &&
+      !_imageBusy &&
+      (widget.inspectionUnit == null ||
+          (_isInspectionSpecialist &&
+              _activeProtocolId != null &&
+              _inspectionHistoryByProtocol.containsKey(_activeProtocolId)));
+
   Future<void> _runCompare() async {
+    if (_comparing || _aiLoading || _exactDeltaEComputing) return;
     if (!_allows(ProductCapability.runInspection)) {
       _showPlanRequired('Сравнение изображений');
       return;
@@ -1643,6 +1675,9 @@ class _CompareScreenState extends State<CompareScreen> {
         'Сначала выберите эталон, поставьте точки на образце и нажмите «Рассчитать». После этого можно запускать сравнение.',
       );
       return;
+    }
+    if (widget.inspectionUnit != null) {
+      if (!_isInspectionSpecialist || _result != null) return;
     }
     final preservedTimedSteps = _timedSteps
         .where(
@@ -2107,15 +2142,18 @@ class _CompareScreenState extends State<CompareScreen> {
     final now = replacingCurrent ? _activeProtocolCreatedAt! : DateTime.now();
     final referenceId = _activeReferenceId ?? '';
     final jobNumber = _currentJobNumber;
+    final repeat = _repeatSample;
     final sampleNumber = replacingCurrent
         ? _activeProtocolSampleNo!
-        : _nextSampleNumberFor(minValue: _sampleNo);
+        : repeat?.sampleNo ?? _nextSampleNumberFor(minValue: _sampleNo);
     final sampleImageId = replacingCurrent
         ? _activeProtocolSampleImageId!
         : '$_currentJobId-sample-$sampleNumber-${now.millisecondsSinceEpoch}';
     final protocolId = replacingCurrent
         ? _activeProtocolId!
         : now.millisecondsSinceEpoch.toString();
+    final decision =
+        replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
     final protocol = CheckProtocol(
       id: protocolId,
       createdAt: now,
@@ -2143,16 +2181,13 @@ class _CompareScreenState extends State<CompareScreen> {
       apertureMm: _measurementSettings.aperture.diameterMm,
       aiAnalysisPerformed: _aiResult != null,
       aiVerdict: _aiResult?.verdict ?? '',
-      inspectionDecision: _inspectionDecision,
-      inspectionDecisionNote: _inspectionDecisionNote,
+      aiReport: _aiResult,
+      inspectionDecision: decision?.decisionStatus ?? _inspectionDecision,
+      inspectionDecisionNote: decision?.decisionNote ?? _inspectionDecisionNote,
       inspectionDecisionAt: _inspectionDecisionAt,
       stages: _checkProtocolStages(r),
     );
     if (!mounted) return;
-    setState(() {
-      _sampleNo = sampleNumber;
-      _currentProtocol = protocol;
-    });
     if (!replacingCurrent && widget.checkUsageService != null) {
       await widget.checkUsageService!.recordCompletedCheck(
         checkId: protocol.id,
@@ -2160,9 +2195,34 @@ class _CompareScreenState extends State<CompareScreen> {
       );
       widget.onCheckUsageChanged?.call();
     }
+    final unit = widget.inspectionUnit;
+    final workflow = widget.productionWorkflowService;
+    if (!replacingCurrent && unit != null && workflow != null) {
+      if (repeat == null) {
+        await workflow.recordInspectionAttempt(
+          unitId: unit.id,
+          protocolId: protocolId,
+          score: r.score,
+        );
+      } else {
+        await workflow.recordInspectionRetry(
+          attemptId: repeat.attempts.last.attemptId,
+          protocolId: protocolId,
+          score: r.score,
+        );
+      }
+    }
+    if (mounted) {
+      setState(() {
+        _sampleNo = sampleNumber;
+        _currentProtocol = protocol;
+      });
+    }
     await CheckHistoryService.saveLast(protocol);
+    final refImage = _refImg;
+    final cmpImage = _cmpImg;
     _cloudProtocolSyncQueue = _cloudProtocolSyncQueue.then(
-      (_) => _syncProtocolToCloud(protocol, r.diffL3),
+      (_) => _syncProtocolToCloud(protocol, r.diffL3, refImage, cmpImage),
     );
     unawaited(_cloudProtocolSyncQueue);
     if (mounted) {
@@ -2173,21 +2233,16 @@ class _CompareScreenState extends State<CompareScreen> {
         _activeProtocolSampleNo = sampleNumber;
       });
     }
-    final unit = widget.inspectionUnit;
-    final workflow = widget.productionWorkflowService;
-    if (!replacingCurrent && unit != null && workflow != null) {
-      await workflow.recordInspectionAttempt(
-        unitId: unit.id,
-        protocolId: protocolId,
-        score: r.score,
-      );
-      if (mounted) unawaited(_loadInspectionHistory());
+    if (!replacingCurrent && unit != null && workflow != null && mounted) {
+      await _loadInspectionHistory();
     }
   }
 
   Future<void> _syncProtocolToCloud(
     CheckProtocol protocol,
     Uint8List? differenceMap,
+    Uint8List? refImage,
+    Uint8List? cmpImage,
   ) async {
     final repository = widget.protocolCloudRepository;
     if (repository == null) return;
@@ -2212,8 +2267,8 @@ class _CompareScreenState extends State<CompareScreen> {
       await repository.saveProtocol(
         protocol,
         previewPng: preview,
-        referenceImage: settings.syncOriginals ? _refImg : null,
-        sampleImage: settings.syncOriginals ? _cmpImg : null,
+        referenceImage: settings.syncOriginals ? refImage : null,
+        sampleImage: settings.syncOriginals ? cmpImage : null,
       );
       _setCompareStatus(
         settings.syncOriginals
@@ -2367,7 +2422,9 @@ class _CompareScreenState extends State<CompareScreen> {
         result == 'camera' ? ImageSource.camera : ImageSource.gallery;
     final x = await _picker.pickImage(source: source, imageQuality: 92);
     if (x == null) return;
-    if (isRef && replacingExisting) _rememberReferenceForReplacement();
+    if (isRef && replacingExisting && !_isRepeatingSample) {
+      _rememberReferenceForReplacement();
+    }
 
     setState(() {
       _imageBusy = true;
@@ -2405,6 +2462,8 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _startNextSample() async {
+    if (!_canStartNextSample) return;
+    final restoreReference = _isRepeatingSample;
     final nextSampleNumber = _nextSampleNumberFor(minValue: _sampleNo + 1);
     setState(() {
       _workspaceView = _WorkspaceView.sample;
@@ -2419,10 +2478,22 @@ class _CompareScreenState extends State<CompareScreen> {
       _tempCmpPts = [];
       _clearComputedResultState();
       _referenceReplacementBackup = null;
+      if (restoreReference) {
+        _repeatSample = null;
+        _refImg = null;
+        _refImgSize = null;
+        _refAligned = null;
+        _refCropApplied = false;
+        _activeReferenceId = null;
+        _savedRefLabel = null;
+        _layoutProfile = null;
+        _refAnchorPts = null;
+      }
     });
     _cmpAlignCtrl.value = Matrix4.identity();
     _resultCmpCtrl.value = Matrix4.identity();
-    await _pickImage(false);
+    if (restoreReference) await _loadSavedReference();
+    if (mounted && _refImg != null) await _pickImage(false);
   }
 
   void _finishInspection() {
@@ -2481,6 +2552,10 @@ class _CompareScreenState extends State<CompareScreen> {
       ),
     );
     if (selected == null || !mounted) return;
+    if (_isRepeatingSample) {
+      await _activateSavedReference(selected, showMessage: false);
+      return;
+    }
     final replacesCurrent =
         _cmpImg != null && _activeReferenceId != selected.id;
     setState(() {
@@ -2580,16 +2655,19 @@ class _CompareScreenState extends State<CompareScreen> {
 
   Future<bool> _prepareReferenceForSample() async {
     if (_refImg == null) return false;
-    if (_currentReferenceIsStored) return true;
+    if (!_isRepeatingSample && _currentReferenceIsStored) return true;
     if (!_refCropApplied) {
       await xpDlg(
         context,
         'Рамка эталона',
-        'Сначала выделите область эталона. После перехода к образцу '
-            'обрезанный эталон сохранится автоматически.',
+        _isRepeatingSample
+            ? 'Сначала выделите область нового эталона.'
+            : 'Сначала выделите область эталона. После перехода к образцу '
+                'обрезанный эталон сохранится автоматически.',
       );
       return false;
     }
+    if (_isRepeatingSample) return true;
     final previous = _referenceReplacementBackup;
     if (previous != null) {
       final choice = await _confirmReferenceReplacement();
@@ -2713,6 +2791,9 @@ class _CompareScreenState extends State<CompareScreen> {
   ) async {
     switch (value) {
       case 'replace':
+        if (view == _WorkspaceView.sample && _isRepeatingSample) {
+          if (!await _prepareReferenceForSample() || !mounted) return;
+        }
         await _pickImage(
           view == _WorkspaceView.reference,
           replacingExisting: view == _WorkspaceView.reference,
@@ -2845,6 +2926,7 @@ class _CompareScreenState extends State<CompareScreen> {
 
   void _resetComparison() {
     setState(() {
+      _repeatSample = null;
       _workspaceView = _WorkspaceView.reference;
       _refImg = null;
       _refCropApplied = false;
@@ -3184,8 +3266,6 @@ class _CompareScreenState extends State<CompareScreen> {
         _showInspectorSheet();
       case 'savedReference':
         await _showSavedReferencePicker();
-      case 'ai':
-        await _runAiAnalysis();
       case 'shortProtocol':
         await _showPersonalShortProtocol();
       case 'new':
@@ -3464,7 +3544,9 @@ class _CompareScreenState extends State<CompareScreen> {
       '1' => 'Указать работу',
       '2' => 'Загрузить эталон',
       '3' => 'Выделить область эталона',
-      '4' => 'Загрузить образец',
+      '4' => _isRepeatingSample && _workspaceView == _WorkspaceView.reference
+          ? 'Использовать эталон и загрузить образец'
+          : 'Загрузить образец',
       '5' => 'Выделить область образца',
       '6' => 'Совместить изображения',
       '7' => 'Запустить сравнение',
@@ -3938,10 +4020,14 @@ class _CompareScreenState extends State<CompareScreen> {
               required String tooltip,
               required String label,
               required IconData icon,
-              required VoidCallback onTap,
+              required VoidCallback? onTap,
               bool selected = false,
             }) {
-              final color = selected ? const Color(0xFFFFA23F) : _hudGreen;
+              final color = onTap == null
+                  ? Colors.white38
+                  : selected
+                      ? const Color(0xFFFFA23F)
+                      : _hudGreen;
               return Expanded(
                 child: Tooltip(
                   message: tooltip,
@@ -4013,7 +4099,7 @@ class _CompareScreenState extends State<CompareScreen> {
                     tooltip: 'Следующий образец',
                     label: compact ? 'Следующий' : 'Следующий образец',
                     icon: Icons.arrow_forward_rounded,
-                    onTap: _startNextSample,
+                    onTap: _canStartNextSample ? _startNextSample : null,
                   ),
                   const VerticalDivider(
                     width: 1,
@@ -4144,12 +4230,17 @@ class _CompareScreenState extends State<CompareScreen> {
       ),
       _WorkflowAction(
         '7',
-        _result == null ? 'Сравнить' : 'Сравнить повторно',
+        _result == null || widget.inspectionUnit != null
+            ? 'Сравнить'
+            : 'Сравнить повторно',
         Icons.compare,
         done: _result != null,
         active: _result == null && _canStartCompareAction,
         busy: _comparing,
-        onTap: _canStartCompareAction && !_comparing && !_imageBusy
+        onTap: _canStartCompareAction &&
+                !_comparing &&
+                !_imageBusy &&
+                (_result == null || widget.inspectionUnit == null)
             ? _runCompare
             : null,
       ),
@@ -4273,7 +4364,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (calibrationView != null && calibrationView != view) return;
     if (view == _WorkspaceView.sample &&
         _refImg != null &&
-        !_currentReferenceIsStored) {
+        (_isRepeatingSample || !_currentReferenceIsStored)) {
       unawaited(_openSampleStage());
       return;
     }
@@ -4454,9 +4545,7 @@ class _CompareScreenState extends State<CompareScreen> {
             r != null || (visibleEntries.isNotEmpty && !_comparing);
         final ledgerHeight =
             showLedger ? _sampleLedgerHeight(visibleEntries.length) : 0.0;
-        final chromeHeight = r == null
-            ? 0.0
-            : 70.0 + (widget.inspectionUnit == null ? 0.0 : 46.0);
+        final chromeHeight = r == null ? 0.0 : 70.0;
         final naturalHeight = availableWidth * 9 / 16 + chromeHeight;
         final stageHeight = max(viewportHeight - ledgerHeight, naturalHeight);
 
@@ -4517,8 +4606,6 @@ class _CompareScreenState extends State<CompareScreen> {
                       ),
                     ),
                     _resultModeHud(),
-                    if (widget.inspectionUnit != null)
-                      _productionInspectionDecisionBar(),
                   ] else if (_comparing)
                     const Expanded(
                       child: Center(
@@ -4574,74 +4661,6 @@ class _CompareScreenState extends State<CompareScreen> {
     );
   }
 
-  Widget _productionInspectionDecisionBar() {
-    return Container(
-      height: 46,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      decoration: const BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(top: BorderSide(color: AppTheme.line)),
-      ),
-      child: LayoutBuilder(builder: (context, constraints) {
-        final compact = constraints.maxWidth < 620;
-        final gap = compact ? 4.0 : 6.0;
-        final padding = EdgeInsets.symmetric(horizontal: compact ? 6 : 10);
-        final outlinedStyle = OutlinedButton.styleFrom(
-          minimumSize: const Size(0, 34),
-          padding: padding,
-          visualDensity: VisualDensity.compact,
-        );
-        final tonalStyle = FilledButton.styleFrom(
-          minimumSize: const Size(0, 34),
-          padding: padding,
-          visualDensity: VisualDensity.compact,
-        );
-        return Row(children: [
-          Expanded(
-            child: Tooltip(
-              message: 'Повторить сравнение',
-              child: OutlinedButton.icon(
-                key: const ValueKey('repeat-production-comparison'),
-                style: outlinedStyle,
-                onPressed:
-                    _productionDecisionBusy || _comparing ? null : _runCompare,
-                icon: const Icon(Icons.replay_rounded, size: 16),
-                label: Text(compact ? 'Ещё раз' : 'Сравнить ещё раз'),
-              ),
-            ),
-          ),
-          SizedBox(width: gap),
-          Expanded(
-            child: Tooltip(
-              message: _aiResult == null
-                  ? 'Запустить AI-анализ'
-                  : 'Повторить AI-анализ',
-              child: FilledButton.tonalIcon(
-                key: const ValueKey('production-ai-analysis'),
-                style: tonalStyle,
-                onPressed: _productionDecisionBusy || _comparing || _aiLoading
-                    ? null
-                    : _runAiAnalysis,
-                icon: _aiLoading
-                    ? const SizedBox.square(
-                        dimension: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Icon(
-                        _aiResult == null
-                            ? Icons.auto_awesome_outlined
-                            : Icons.auto_awesome,
-                        size: 16,
-                      ),
-                label: Text(compact ? 'AI' : 'AI-анализ'),
-              ),
-            ),
-          ),
-        ]);
-      }),
-    );
-  }
-
   List<CheckProtocol> _protocolsForCurrentJob(
     List<CheckProtocol> protocols,
   ) {
@@ -4686,7 +4705,7 @@ class _CompareScreenState extends State<CompareScreen> {
     final chronological = serverGroups.entries.toList()
       ..forEach(
         (entry) => entry.value.sort(
-          (a, b) => a.attemptedAt.compareTo(b.attemptedAt),
+          (a, b) => a.attemptNumber.compareTo(b.attemptNumber),
         ),
       )
       ..sort(
@@ -4704,11 +4723,10 @@ class _CompareScreenState extends State<CompareScreen> {
             latest.protocolOwnerUserId,
             latest.protocolId
           )];
-      if (latest.protocolId.isNotEmpty) {
-        representedProtocols.add(latest.protocolId);
-      }
+      representedProtocols
+          .addAll(attempts.map((attempt) => attempt.protocolId));
       entries.add((
-        sampleNo: indexed.$1 + 1,
+        sampleNo: latest.sampleNumber ?? indexed.$1 + 1,
         key: 'server-${indexed.$2.key}',
         protocol: protocol,
         attempts: attempts,
@@ -4891,20 +4909,20 @@ class _CompareScreenState extends State<CompareScreen> {
 
   Widget _sampleLedgerRow(_SampleLedgerEntry entry, int index) {
     final attempt = entry.attempts.lastOrNull;
-    final expansionKey = '${widget.organizationAccess.organizationId}:'
-        '$_currentJobId:${entry.key}:${attempt?.attemptId}';
+    final expansionKey =
+        '${widget.organizationAccess.organizationId}:$_currentJobId:${entry.key}';
     final expanded = _expandedSampleKey == expansionKey;
     final protocol = entry.protocol;
     final current = _activeProtocolId != null &&
         (protocol?.id == _activeProtocolId ||
             attempt?.protocolId == _activeProtocolId);
-    final ai = protocol == null
-        ? '—'
-        : !protocol.aiAnalysisPerformed
-            ? 'не выполнялся'
-            : protocol.aiVerdict.isEmpty
-                ? 'выполнен'
-                : protocol.aiVerdict;
+    final showAi = expanded && _expandedSampleShowsAi;
+    final showProtocol = expanded && !showAi;
+    final report = (current ? _aiResult : null) ?? protocol?.aiReport;
+    final hasAi = report != null || protocol?.aiAnalysisPerformed == true;
+    final canRunAi =
+        current && _result != null && _allows(ProductCapability.aiAnalysis);
+    final aiBusy = current && _aiLoading;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -4915,11 +4933,12 @@ class _CompareScreenState extends State<CompareScreen> {
                   ? const Color(0xFF202C30)
                   : const Color(0xFF243237),
           child: Semantics(
-            expanded: expanded,
+            expanded: showProtocol,
             child: InkWell(
               key: ValueKey('sample-ledger-row-${entry.key}'),
               onTap: () => setState(() {
-                _expandedSampleKey = expanded ? null : expansionKey;
+                _expandedSampleKey = showProtocol ? null : expansionKey;
+                _expandedSampleShowsAi = false;
               }),
               child: SizedBox(
                 height: 31,
@@ -4944,7 +4963,9 @@ class _CompareScreenState extends State<CompareScreen> {
                                 color: current ? _hudGreen : null,
                                 bold: current),
                             Icon(
-                              expanded ? Icons.expand_less : Icons.expand_more,
+                              showProtocol
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
                               size: 14,
                               color: const Color(0xFFD8E4E8),
                             ),
@@ -4958,9 +4979,24 @@ class _CompareScreenState extends State<CompareScreen> {
                       _sampleLedgerCell(
                           '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
                           flex: 3),
-                      _sampleLedgerCell(ai, flex: 5),
-                      _sampleLedgerCell('Проверен',
-                          flex: 3, color: const Color(0xFFFFA253), bold: true),
+                      _sampleAiCell(
+                        entry,
+                        verdict: report?.verdict ?? protocol?.aiVerdict ?? '',
+                        hasReport: hasAi,
+                        canRun: canRunAi,
+                        busy: aiBusy,
+                        expanded: showAi,
+                        onTap: () {
+                          setState(() {
+                            _expandedSampleKey = showAi ? null : expansionKey;
+                            _expandedSampleShowsAi = !showAi;
+                          });
+                          if (!showAi && !hasAi && canRunAi && !aiBusy) {
+                            unawaited(_runAiAnalysis());
+                          }
+                        },
+                      ),
+                      _sampleStageCell(entry),
                       Expanded(
                         flex: 5,
                         child: Align(
@@ -4991,7 +5027,14 @@ class _CompareScreenState extends State<CompareScreen> {
             ),
           ),
         ),
-        if (expanded) ...[
+        if (showAi)
+          _sampleAiReport(
+            report,
+            hasReport: hasAi,
+            canRun: canRunAi,
+            busy: aiBusy,
+          ),
+        if (showProtocol) ...[
           if (protocol != null && protocol.stages.isNotEmpty)
             _protocolStageTable(protocol.stages)
           else
@@ -5002,8 +5045,268 @@ class _CompareScreenState extends State<CompareScreen> {
                 style: TextStyle(fontSize: 11, color: Color(0xFFD8E4E8)),
               ),
             ),
+          for (final previous in entry.attempts.reversed.skip(1))
+            _previousAttemptTile(previous),
         ],
       ],
+    );
+  }
+
+  Widget _previousAttemptTile(ProductionInspectionHistoryItem attempt) {
+    final protocol = _protocolsForCurrentJob(CheckHistoryService.checks.value)
+            .where((item) =>
+                item.id == attempt.protocolId &&
+                item.ownerUserId == attempt.protocolOwnerUserId)
+            .firstOrNull ??
+        _serverSampleProtocols[(
+          attempt.protocolOwnerUserId,
+          attempt.protocolId
+        )];
+    return Material(
+      color: AppTheme.surface,
+      child: ExpansionTile(
+        dense: true,
+        title: Text('Попытка №${attempt.attemptNumber} · '
+            '${_protocolTime(attempt.attemptedAt)} · ${attempt.score.toStringAsFixed(1)}%'),
+        children: [
+          if (protocol != null && protocol.stages.isNotEmpty)
+            _protocolStageTable(protocol.stages)
+          else
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Text('Сохранены время и оценка попытки.'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  bool get _canPrepareSampleRetry =>
+      _isInspectionSpecialist &&
+      !_referenceRestorePending &&
+      !_imageBusy &&
+      !_comparing &&
+      _calStep == 0 &&
+      !_calibrating &&
+      !_exactDeltaEComputing &&
+      !_aiLoading &&
+      !_productionDecisionBusy;
+
+  Widget _sampleStageCell(_SampleLedgerEntry entry) {
+    const color = Color(0xFFFFA253);
+    if (!_isInspectionSpecialist || entry.attempts.isEmpty) {
+      return _sampleLedgerCell('Проверен', flex: 3, color: color, bold: true);
+    }
+    return Expanded(
+      flex: 3,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: PopupMenuButton<bool>(
+          key: ValueKey('repeat-sample-${entry.key}'),
+          tooltip: 'Проверен · образец №${entry.sampleNo}',
+          enabled: _canPrepareSampleRetry,
+          onSelected: (_) => _prepareSampleRetry(entry),
+          itemBuilder: (context) => const [
+            PopupMenuItem(value: true, child: Text('Проверить ещё раз')),
+          ],
+          child: const Padding(
+            padding: EdgeInsets.symmetric(vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    'Проверен',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                Icon(Icons.expand_more, color: color, size: 12),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _prepareSampleRetry(_SampleLedgerEntry entry) async {
+    if (!_canPrepareSampleRetry) return;
+    final attempt = entry.attempts.last;
+    final organizationId = widget.organizationAccess.organizationId;
+    final repository = widget.protocolCloudRepository;
+    final usesCurrentReference = _activeProtocolId == attempt.protocolId;
+    final currentReference = usesCurrentReference ? _refImg : null;
+    final currentProfile = usesCurrentReference ? _layoutProfile : null;
+    final currentSize = usesCurrentReference ? _refImgSize : null;
+
+    setState(() {
+      _imageBusy = true;
+      _imageBusyLabel = 'Открываю эталон предыдущей проверки…';
+    });
+    Uint8List? reference = currentReference;
+    var referenceFailed = false;
+    try {
+      if (reference == null &&
+          organizationId != null &&
+          repository is OrganizationProtocolReference) {
+        reference = await (repository as OrganizationProtocolReference)
+            .loadOrganizationReference(
+          organizationId: organizationId,
+          jobId: attempt.jobId,
+          ownerUserId: attempt.protocolOwnerUserId,
+          protocolId: attempt.protocolId,
+        );
+      }
+    } catch (_) {
+      referenceFailed = true;
+    } finally {
+      if (mounted) setState(() => _imageBusy = false);
+    }
+    if (!mounted ||
+        _currentJobId != attempt.jobId ||
+        widget.organizationAccess.organizationId != organizationId) {
+      return;
+    }
+    setState(() {
+      _clearComputedResultState();
+      _repeatSample = entry;
+      _sampleNo = entry.sampleNo;
+      _workspaceView = _WorkspaceView.reference;
+      _refImg = reference;
+      _refImgSize = currentSize;
+      _refCropApplied = reference != null;
+      _refAligned = null;
+      _refAnchorPts = null;
+      _layoutProfile = currentProfile;
+      _activeReferenceId =
+          reference == null ? null : entry.protocol?.referenceId;
+      _savedRefLabel =
+          reference == null ? null : entry.protocol?.referenceLabel ?? 'Эталон';
+      _cmpImg = null;
+      _cmpImgSize = null;
+      _cmpCropApplied = false;
+      _cmpAligned = null;
+      _cmpAnchorPts = null;
+      _calStep = 0;
+      _tempRefPts = [];
+      _tempCmpPts = [];
+      _referenceReplacementBackup = null;
+      _resetZoomControllers();
+    });
+    if (_workspaceScrollCtrl.hasClients) _workspaceScrollCtrl.jumpTo(0);
+    if (reference == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(referenceFailed
+              ? 'Не удалось открыть эталон из архива. Загрузите эталон для этой попытки.'
+              : 'Эталон не сохранён в архиве. Загрузите эталон для этой попытки.'),
+        ),
+      );
+    }
+  }
+
+  Widget _sampleAiCell(
+    _SampleLedgerEntry entry, {
+    required String verdict,
+    required bool hasReport,
+    required bool canRun,
+    required bool busy,
+    required bool expanded,
+    required VoidCallback onTap,
+  }) {
+    if (!hasReport && !canRun) {
+      return _sampleLedgerCell(
+        entry.protocol == null ? '—' : 'не выполнялся',
+        flex: 5,
+      );
+    }
+    final text = busy
+        ? 'Анализ…'
+        : hasReport
+            ? (verdict.isEmpty ? 'Отчёт AI' : verdict)
+            : 'Запустить';
+    return Expanded(
+      flex: 5,
+      child: Semantics(
+        expanded: expanded,
+        child: Tooltip(
+          message: hasReport
+              ? 'AI-отчёт · образец №${entry.sampleNo}'
+              : 'Запустить AI-анализ',
+          child: InkWell(
+            key: ValueKey('sample-ai-${entry.key}'),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFF9CDCE2),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Icon(
+                    expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 14,
+                    color: const Color(0xFF9CDCE2),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sampleAiReport(
+    AiAnalysis? report, {
+    required bool hasReport,
+    required bool canRun,
+    required bool busy,
+  }) {
+    return Container(
+      key: const ValueKey('sample-ai-report'),
+      color: AppTheme.surface,
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'AI-отчёт',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 6),
+          if (busy)
+            const Text('AI анализирует изображения…')
+          else if (report != null)
+            ..._aiReportContent(report)
+          else
+            Text(hasReport
+                ? 'Для этой проверки сохранилась только оценка AI.'
+                : 'Отчёт ещё не получен.'),
+          if (canRun && !busy)
+            TextButton(
+              onPressed: _runAiAnalysis,
+              child: Text(
+                  hasReport ? 'Повторить AI-анализ' : 'Запустить AI-анализ'),
+            ),
+        ],
+      ),
     );
   }
 
@@ -5012,16 +5315,19 @@ class _CompareScreenState extends State<CompareScreen> {
     final label = _inspectionDecisionLabel(status);
     final color = _inspectionDecisionColor(status);
     final attempt = entry.attempts.lastOrNull;
-    final action = switch (widget.organizationAccess.role) {
-      OrganizationRole.admin when status != 'approved' =>
-        ProductionInspectionDecision.approved,
-      OrganizationRole.employee when status != 'blocked' =>
-        ProductionInspectionDecision.blocked,
-      _ => null,
-    };
-    final actionable = action != null &&
+    final canDecide = _isInspectionSpecialist &&
         attempt != null &&
         widget.productionWorkflowService != null;
+    final pending = status == 'checking' || status == 'pending';
+    final action = !canDecide || pending
+        ? null
+        : status == 'blocked'
+            ? (attempt.recheckedAfterBlock
+                ? ProductionInspectionDecision.approved
+                : null)
+            : ProductionInspectionDecision.blocked;
+    final chooseDecision = canDecide && pending;
+    final actionable = chooseDecision || action != null;
     final actionLabel = action == ProductionInspectionDecision.approved
         ? 'Допустить'
         : 'Заблокировать';
@@ -5060,25 +5366,44 @@ class _CompareScreenState extends State<CompareScreen> {
       color: color.withValues(alpha: actionable ? 0.16 : 0.09),
       shape: shape,
       clipBehavior: Clip.antiAlias,
-      child: actionable
-          ? Tooltip(
-              message: actionLabel,
-              child: InkWell(
-                key: ValueKey('sample-decision-${entry.key}'),
-                customBorder: shape,
-                hoverColor: color.withValues(alpha: 0.16),
-                onTap: _productionDecisionBusy
-                    ? null
-                    : () => _decideSample(entry.sampleNo, attempt, action),
-                child: content,
-              ),
-            )
-          : decisionAt == null
-              ? content
-              : Tooltip(
-                  message: '$label · ${_protocolTime(decisionAt)}',
-                  child: content,
+      child: chooseDecision
+          ? PopupMenuButton<ProductionInspectionDecision>(
+              key: ValueKey('sample-decision-${entry.key}'),
+              tooltip: 'Назначить решение',
+              enabled: !_productionDecisionBusy && !_comparing,
+              onSelected: (decision) =>
+                  _decideSample(entry.sampleNo, attempt, decision),
+              itemBuilder: (context) => const [
+                PopupMenuItem(
+                  value: ProductionInspectionDecision.approved,
+                  child: Text('Допустить'),
                 ),
+                PopupMenuItem(
+                  value: ProductionInspectionDecision.blocked,
+                  child: Text('Заблокировать'),
+                ),
+              ],
+              child: content,
+            )
+          : action != null && attempt != null
+              ? Tooltip(
+                  message: actionLabel,
+                  child: InkWell(
+                    key: ValueKey('sample-decision-${entry.key}'),
+                    customBorder: shape,
+                    hoverColor: color.withValues(alpha: 0.16),
+                    onTap: _productionDecisionBusy || _comparing
+                        ? null
+                        : () => _decideSample(entry.sampleNo, attempt, action),
+                    child: content,
+                  ),
+                )
+              : decisionAt == null
+                  ? content
+                  : Tooltip(
+                      message: '$label · ${_protocolTime(decisionAt)}',
+                      child: content,
+                    ),
     );
   }
 
@@ -5088,7 +5413,11 @@ class _CompareScreenState extends State<CompareScreen> {
     ProductionInspectionDecision decision,
   ) async {
     final workflow = widget.productionWorkflowService;
-    if (workflow == null || _productionDecisionBusy) return;
+    if (!_isInspectionSpecialist ||
+        workflow == null ||
+        _productionDecisionBusy) {
+      return;
+    }
     final approve = decision == ProductionInspectionDecision.approved;
     final action = approve ? 'Допустить' : 'Заблокировать';
     var note = '';
@@ -5575,6 +5904,7 @@ class _CompareScreenState extends State<CompareScreen> {
           apertureMm: _measurementSettings.aperture.diameterMm,
           aiAnalysisPerformed: _aiResult != null,
           aiVerdict: _aiResult?.verdict ?? '',
+          aiReport: _aiResult,
           inspectionDecision: _inspectionDecision,
           inspectionDecisionNote: _inspectionDecisionNote,
           inspectionDecisionAt: _inspectionDecisionAt,
@@ -6783,21 +7113,21 @@ class _CompareScreenState extends State<CompareScreen> {
     if (ai == null) {
       return _inspectorSection('AI анализ', const [
         Text(
-          'AI-отчёт появится здесь после запуска AI-анализа в строке действий после сравнения.',
+          'AI-отчёт появится после запуска анализа в строке образца.',
           style: TextStyle(fontSize: 11, height: 1.4, color: Colors.black54),
         ),
       ]);
     }
 
-    return _inspectorSection('AI анализ', [
+    return _inspectorSection('AI анализ', _aiReportContent(ai));
+  }
+
+  List<Widget> _aiReportContent(AiAnalysis ai) {
+    return [
       _aiVerdictBadge(ai),
-      if (ai.summary.trim().isNotEmpty) ...[
-        const SizedBox(height: 8),
-        Text(ai.summary, style: const TextStyle(fontSize: 11, height: 1.45)),
-      ],
       if (ai.issues.isNotEmpty) ...[
         const SizedBox(height: 8),
-        ...ai.issues.take(4).map(_aiIssueTile),
+        ...ai.issues.map(_aiIssueTile),
       ],
       if (ai.recommendations.isNotEmpty) ...[
         const SizedBox(height: 8),
@@ -6806,24 +7136,22 @@ class _CompareScreenState extends State<CompareScreen> {
           style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: 4),
-        ...ai.recommendations.take(4).map(
-              (text) => Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('• ', style: TextStyle(fontSize: 11)),
-                      Expanded(
-                        child: Text(
-                          text,
-                          style: const TextStyle(fontSize: 11, height: 1.35),
-                        ),
-                      ),
-                    ]),
+        ...ai.recommendations.map(
+          (text) => Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('• ', style: TextStyle(fontSize: 11)),
+              Expanded(
+                child: Text(
+                  text,
+                  style: const TextStyle(fontSize: 11, height: 1.35),
+                ),
               ),
-            ),
+            ]),
+          ),
+        ),
       ],
-    ]);
+    ];
   }
 
   Widget _technicalConclusionSection(CompareResult r) {

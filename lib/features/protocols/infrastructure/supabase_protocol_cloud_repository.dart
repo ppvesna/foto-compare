@@ -7,7 +7,10 @@ import '../domain/check_protocol.dart';
 import '../domain/protocol_cloud_repository.dart';
 
 class SupabaseProtocolCloudRepository
-    implements ProtocolCloudRepository, OrganizationProtocolLookup {
+    implements
+        ProtocolCloudRepository,
+        OrganizationProtocolLookup,
+        OrganizationProtocolReference {
   final SupabaseClient client;
   final CloudStorage storage;
   final String ownerUserId;
@@ -150,6 +153,30 @@ class SupabaseProtocolCloudRepository
           Map<String, dynamic>.from(row['protocol_data'] as Map),
         ),
     };
+  }
+
+  @override
+  Future<Uint8List?> loadOrganizationReference({
+    required String organizationId,
+    required String jobId,
+    required String ownerUserId,
+    required String protocolId,
+  }) async {
+    final row = await client
+        .from('cloud_check_protocols')
+        .select('reference_asset_id')
+        .eq('organization_id', organizationId)
+        .eq('job_id', jobId)
+        .eq('owner_user_id', ownerUserId)
+        .eq('protocol_id', protocolId)
+        .maybeSingle();
+    final reference = row?['reference_asset_id'] as String?;
+    if (reference == null) return null;
+    final scope = CloudAssetScope.organizationJob(
+      organizationId: organizationId,
+      jobId: jobId,
+    );
+    return storage.download(reference, scope: scope);
   }
 
   @override

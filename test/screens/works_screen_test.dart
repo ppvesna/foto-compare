@@ -610,6 +610,14 @@ class _FakeWorkflowService implements ProductionWorkflowService {
       'inspection-1';
 
   @override
+  Future<String> recordInspectionRetry({
+    required String attemptId,
+    required String protocolId,
+    required double score,
+  }) async =>
+      'inspection-1';
+
+  @override
   Future<void> decideInspection({
     required String attemptId,
     required String expectedStatus,

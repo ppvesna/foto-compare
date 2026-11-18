@@ -1,3 +1,5 @@
+import 'ai_analysis.dart';
+
 class CheckProtocol {
   final String id;
   final DateTime createdAt;
@@ -25,6 +27,7 @@ class CheckProtocol {
   final double apertureMm;
   final bool aiAnalysisPerformed;
   final String aiVerdict;
+  final AiAnalysis? aiReport;
   // Nullable only for hot-upgraded/legacy in-memory objects. JSON loading and
   // every new protocol still receive the explicit safe defaults below.
   final String? inspectionDecision;
@@ -59,6 +62,7 @@ class CheckProtocol {
     this.apertureMm = 2,
     this.aiAnalysisPerformed = false,
     this.aiVerdict = '',
+    this.aiReport,
     this.inspectionDecision = 'pending',
     this.inspectionDecisionNote = '',
     this.inspectionDecisionAt,
@@ -96,6 +100,9 @@ class CheckProtocol {
         apertureMm: (json['apertureMm'] as num?)?.toDouble() ?? 2,
         aiAnalysisPerformed: json['aiAnalysisPerformed'] as bool? ?? false,
         aiVerdict: json['aiVerdict'] as String? ?? '',
+        aiReport: json['aiReport'] is Map<String, dynamic>
+            ? AiAnalysis.fromJson(json['aiReport'] as Map<String, dynamic>)
+            : null,
         inspectionDecision: json['inspectionDecision'] as String? ?? 'pending',
         inspectionDecisionNote: json['inspectionDecisionNote'] as String? ?? '',
         inspectionDecisionAt: json['inspectionDecisionAt'] == null
@@ -135,6 +142,7 @@ class CheckProtocol {
         'apertureMm': apertureMm,
         'aiAnalysisPerformed': aiAnalysisPerformed,
         'aiVerdict': aiVerdict,
+        if (aiReport != null) 'aiReport': aiReport!.toJson(),
         'inspectionDecision': inspectionDecision,
         'inspectionDecisionNote': inspectionDecisionNote,
         'inspectionDecisionAt': inspectionDecisionAt?.toIso8601String(),

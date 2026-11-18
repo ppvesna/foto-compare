@@ -45,3 +45,12 @@ abstract interface class OrganizationProtocolLookup {
     required Set<String> protocolIds,
   });
 }
+
+abstract interface class OrganizationProtocolReference {
+  Future<Uint8List?> loadOrganizationReference({
+    required String organizationId,
+    required String jobId,
+    required String ownerUserId,
+    required String protocolId,
+  });
+}

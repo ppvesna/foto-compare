@@ -6,6 +6,7 @@ const SYSTEM_PROMPT = `Ты эксперт по контролю качеств�
 2. Фотография распечатки этого файла
 
 Твоя задача — проанализировать качество печати и найти отличия.
+Оба изображения уже приложены к сообщению. Сравни их визуально. Не вызывай инструменты и не запрашивай подтверждение.
 Отвечай ТОЛЬКО валидным JSON без markdown-блоков.`;
 
 const USER_PROMPT =
@@ -30,6 +31,12 @@ const USER_PROMPT =
 }
 
 Если печать качественная и проблем нет — issues должен быть пустым массивом.`;
+
+class AgentFailure extends Error {
+  constructor(readonly code: string, message: string, readonly status = 502) {
+    super(message);
+  }
+}
 
 const CORS_HEADERS = { "Access-Control-Allow-Origin": "*" };
 
@@ -66,20 +73,25 @@ async function analyzeWithAgent(
   const agentId = Deno.env.get("AGENT_ID");
   const environmentId = Deno.env.get("ENV_ID");
   if (!apiKey || !agentId || !environmentId) {
-    throw new Error("Не настроены ANTHROPIC_API_KEY, AGENT_ID или ENV_ID");
+    throw new AgentFailure(
+      "agent_configuration",
+      "AI-анализ не настроен на сервере",
+    );
   }
 
   const client = new Anthropic({ apiKey, maxRetries: 0 });
   const controller = new AbortController();
+  const deadline = AbortSignal.timeout(110_000);
   const options = {
     signal: AbortSignal.any([
       requestSignal,
       controller.signal,
-      AbortSignal.timeout(110_000),
+      deadline,
     ]),
   };
   const fileIds: string[] = [];
   let sessionId: string | undefined;
+  let step = "upload";
 
   try {
     for (const image of [ref, cmp]) {
@@ -89,6 +101,7 @@ async function analyzeWithAgent(
       fileIds.push(uploaded.id);
     }
     const [refId, cmpId] = fileIds;
+    step = "session";
     const session = await client.beta.sessions.create({
       agent: agentId,
       environment_id: environmentId,
@@ -99,11 +112,13 @@ async function analyzeWithAgent(
     }, options);
     sessionId = session.id;
 
+    step = "stream";
     const stream = await client.beta.sessions.events.stream(
       sessionId,
       {},
       options,
     );
+    step = "send";
     await client.beta.sessions.events.send(sessionId, {
       events: [{
         type: "user.message",
@@ -123,6 +138,7 @@ ${USER_PROMPT}`,
       }],
     }, options);
 
+    step = "response";
     let lastMessage = "";
     for await (const event of stream) {
       if (event.type === "agent.message") {
@@ -132,16 +148,46 @@ ${USER_PROMPT}`,
         if (text.trim()) lastMessage = text;
       }
       if (event.type === "session.error") {
-        throw new Error("Ошибка сессии агента");
+        throw new AgentFailure(
+          `agent_${event.error.type}`,
+          "Агент сообщил об ошибке во время анализа",
+        );
       }
       if (event.type === "session.status_idle") {
-        if (event.stop_reason.type !== "end_turn" || !lastMessage) {
-          throw new Error("Агент не завершил анализ");
+        const reason = event.stop_reason.type;
+        if (reason === "requires_action") {
+          throw new AgentFailure(
+            "agent_requires_action",
+            "Агент остановился в ожидании подтверждения инструмента",
+          );
+        }
+        if (reason !== "end_turn" || !lastMessage) {
+          throw new AgentFailure(`agent_${reason}`, "Агент не завершил анализ");
         }
         return lastMessage;
       }
     }
-    throw new Error("Поток агента закрылся до завершения анализа");
+    throw new AgentFailure(
+      "agent_stream_closed",
+      "Связь с агентом прервалась до получения отчёта",
+    );
+  } catch (error) {
+    if (deadline.aborted) {
+      throw new AgentFailure(
+        "agent_timeout",
+        "Агент не успел завершить анализ",
+        504,
+      );
+    }
+    if (error instanceof AgentFailure) throw error;
+    const status = error instanceof Anthropic.APIError
+      ? error.status
+      : undefined;
+    const code = status ? `agent_${step}_${status}` : `agent_${step}`;
+    throw new AgentFailure(
+      code,
+      "Не удалось получить результат анализа от агента",
+    );
   } finally {
     controller.abort();
     const cleanup = { timeout: 4_000 };
@@ -162,8 +208,21 @@ ${USER_PROMPT}`,
 }
 
 function parseAnalysis(raw: string) {
-  const fenced = raw.trim().match(/^```(?:json)?\s*([\s\S]*?)```$/i);
-  const analysis = JSON.parse(fenced?.[1] ?? raw);
+  let analysis;
+  try {
+    analysis = JSON.parse(raw);
+  } catch {
+    // Some turns include a short note before a fenced JSON report.
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    try {
+      analysis = JSON.parse(fenced?.[1] ?? "");
+    } catch {
+      throw new AgentFailure(
+        "agent_invalid_report",
+        "Агент прислал отчёт в неподдерживаемом формате",
+      );
+    }
+  }
   if (
     !analysis ||
     typeof analysis.verdict !== "string" ||
@@ -182,7 +241,10 @@ function parseAnalysis(raw: string) {
       typeof value === "string"
     )
   ) {
-    throw new Error("Агент вернул неполный результат анализа");
+    throw new AgentFailure(
+      "agent_invalid_report",
+      "Агент прислал неполный отчёт",
+    );
   }
   return analysis;
 }
@@ -216,14 +278,15 @@ Deno.serve(async (req: Request) => {
       headers: CORS_HEADERS,
     });
   } catch (error) {
-    // Provider errors can include request context. Keep it out of the response.
-    console.error(
-      "analyze-print: ошибка анализа",
-      error instanceof Anthropic.APIError ? error.status : undefined,
+    const failure = error instanceof AgentFailure ? error : new AgentFailure(
+      "agent_unknown",
+      "Не удалось получить результат анализа от агента",
     );
+    // Log only our diagnostic code, never the image payload or report.
+    console.error("analyze-print:", failure.code);
     return Response.json(
-      { error: "Не удалось получить результат анализа от агента" },
-      { status: 502, headers: CORS_HEADERS },
+      { error: failure.message, code: failure.code },
+      { status: failure.status, headers: CORS_HEADERS },
     );
   }
 });
