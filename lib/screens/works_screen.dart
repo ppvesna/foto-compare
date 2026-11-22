@@ -56,6 +56,7 @@ class _WorksScreenState extends State<WorksScreen> {
   bool _loading = false;
   bool _loadingMore = false;
   bool _detailLoading = false;
+  bool _openingComparison = false;
   bool _hasMore = false;
   String? _error;
 
@@ -845,47 +846,75 @@ class _WorksScreenState extends State<WorksScreen> {
     }
   }
 
-  ProductionWorkUnit? _latestUnit(ProductionWorkDetail detail) {
+  ProductionWorkUnit? _latestUnit(ProductionBatch batch) {
     ProductionWorkUnit? latest;
-    for (final batch in detail.batches) {
-      for (final unit in batch.units) {
-        if (latest == null || unit.createdAt.isAfter(latest.createdAt)) {
-          latest = unit;
-        }
-      }
+    for (final unit in batch.units) {
+      if (latest == null || unit.number > latest.number) latest = unit;
     }
     return latest;
   }
 
   Future<void> _openLatestCheck(ProductionWorkSummary work) async {
-    var detail = await _loadWorkForAction(work);
-    if (detail == null || !mounted) return;
-    var unit = _latestUnit(detail);
+    if (_openingComparison) return;
+    _openingComparison = true;
     try {
-      if (detail.batches.isEmpty) {
-        await widget.workflowService.createBatch(
-          jobId: work.jobId,
-          employeeUserId:
-              widget.currentUserId.isEmpty ? null : widget.currentUserId,
-          reason: 'Начата проверка образца',
-        );
-        detail = await widget.workflowService.loadWork(work.jobId);
+      var detail = await _loadWorkForAction(work);
+      if (detail == null || !mounted) return;
+      ProductionBatch? batch;
+      for (final candidate in detail.batches) {
+        if (batch == null || candidate.number > batch.number) batch = candidate;
       }
-      if (unit == null && detail.batches.isNotEmpty) {
-        await widget.workflowService.createUnit(
-          batchId: detail.batches.first.id,
+      final currentUserId = widget.currentUserId.trim();
+      final employeeChanged = batch != null &&
+          currentUserId.isNotEmpty &&
+          batch.employeeUserId != currentUserId;
+      if (batch == null || employeeChanged) {
+        final batchId = await widget.workflowService.createBatch(
+          jobId: work.jobId,
+          employeeUserId: currentUserId.isEmpty ? null : currentUserId,
+          reason: employeeChanged
+              ? 'Продолжение проверки другим специалистом'
+              : 'Начата проверка образца',
+          machine: batch?.machine ?? '',
+          material: batch?.material ?? '',
+          format: batch?.format ?? '',
+          inks: batch?.inks ?? '',
+        );
+        if (!mounted) return;
+        detail = await widget.workflowService.loadWork(work.jobId);
+        batch = detail.batches.where((item) => item.id == batchId).firstOrNull;
+      }
+      if (!mounted) return;
+      if (batch == null) {
+        throw StateError('Не удалось получить продолжение работы');
+      }
+      var unit = _latestUnit(batch);
+      if (unit == null) {
+        final unitId = await widget.workflowService.createUnit(
+          batchId: batch.id,
           type: ProductionUnitType.stack,
         );
+        if (!mounted) return;
         detail = await widget.workflowService.loadWork(work.jobId);
-        unit = _latestUnit(detail);
+        unit = detail.batches
+            .where((item) => item.id == batch!.id)
+            .expand((item) => item.units)
+            .where((item) => item.id == unitId)
+            .firstOrNull;
       }
-      if (!mounted || unit == null) return;
+      if (!mounted) return;
+      if (unit == null) {
+        throw StateError('Не удалось получить образец для проверки');
+      }
       widget.onOpenComparison(
         ProductionComparisonTarget(work: detail.summary, unit: unit),
       );
     } catch (error) {
-      if (!mounted) return;
-      setState(() => _error = 'Не удалось начать проверку: $error');
+      if (mounted) {
+        setState(() => _error = 'Не удалось начать проверку: $error');
+      }
+    } finally {
+      _openingComparison = false;
     }
   }
 

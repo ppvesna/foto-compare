@@ -3779,6 +3779,33 @@ class _CompareScreenState extends State<CompareScreen> {
     };
   }
 
+  Widget _sampleCameraCaption({bool completed = false}) {
+    final active = _cameraCalibrationProfile;
+    final name = completed
+        ? (_currentProtocol?.cameraProfileName ??
+            _comparisonCameraProfile?.name ??
+            '')
+        : (active?.enabled == true && active?.model != null
+            ? active!.name
+            : '');
+    final label = name.trim().isEmpty ? 'Без профиля' : 'Камера: $name';
+    return Tooltip(
+      message: label,
+      child: Text(
+        label,
+        key: const ValueKey('current-sample-camera'),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          fontSize: 11,
+          height: 1.25,
+          color: Color(0xFF9CDCE2),
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
   Widget _screenActionPrompt(_WorkflowAction action) {
     final enabled = action.onTap != null && !action.busy;
     final label = action.busy ? 'Выполняется…' : _screenActionLabel(action);
@@ -3813,6 +3840,8 @@ class _CompareScreenState extends State<CompareScreen> {
               color: _hudWarning,
               pixelSize: 1.2,
             ),
+            const SizedBox(height: 6),
+            _sampleCameraCaption(),
             const SizedBox(height: 6),
             const PixelText(
               text: 'СЛЕДУЮЩЕЕ ДЕЙСТВИЕ',
@@ -3876,6 +3905,8 @@ class _CompareScreenState extends State<CompareScreen> {
             color: _hudGreenSecondary,
             pixelSize: compact ? 1.35 : 1.7,
           ),
+          const SizedBox(height: 6),
+          _sampleCameraCaption(completed: true),
           const SizedBox(height: 6),
           PixelText(
             text: label,

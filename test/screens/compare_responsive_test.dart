@@ -716,6 +716,11 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('sample-camera-none')));
     await tester.pumpAndSettle();
     expect(find.text('Профиль камеры'), findsNothing);
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('current-sample-camera')))
+            .data,
+        'Без профиля');
     expect(CheckHistoryService.checks.value, history);
     expect(tester.takeException(), isNull);
   });

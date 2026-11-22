@@ -41,6 +41,70 @@ void main() {
     expect(openedComparison?.unit.id, 'unit-1');
   });
 
+  for (final (owner, empty, missing) in [
+    ('masha', false, false),
+    ('other', false, false),
+    ('other', true, false),
+    ('', false, false),
+    ('masha', true, false),
+    ('masha', true, true),
+  ]) {
+    testWidgets(
+        'Masha opens work: owner=$owner, empty=$empty, missing=$missing',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 760));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final service = _ContinuationWorkflowService(
+        owner: owner,
+        empty: empty,
+        missing: missing,
+      );
+      ProductionComparisonTarget? opened;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: WorksScreen(
+          organizationId: 'org-1',
+          currentUserId: 'masha',
+          organizationAccess: OrganizationAccess.forRole(
+            organizationId: 'org-1',
+            role: OrganizationRole.employee,
+            functions: const {OrganizationMemberFunction.inspectionSpecialist},
+          ),
+          workflowService: service,
+          overlayMode: true,
+          onOpenComparison: (target) => opened = target,
+          onOpenChat: (_) {},
+        )),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('work-row-job-500')));
+      await tester.pumpAndSettle();
+      final needsContinuation = missing || owner != 'masha';
+      expect(service.createdBatches, needsContinuation ? 1 : 0);
+      expect(service.createdUnits, needsContinuation || empty ? 1 : 0);
+      expect(opened?.unit.batchId,
+          needsContinuation ? 'batch-continuation' : 'batch-current');
+      expect(opened?.unit.id,
+          needsContinuation || empty ? 'unit-new' : 'unit-current');
+      if (!missing) {
+        expect(
+            service.batches
+                .where((b) => b.id == 'batch-old')
+                .first
+                .units
+                .first
+                .id,
+            'unit-old');
+      }
+      expect(tester.takeException(), isNull);
+      // Reopening Masha's continuation must reuse it, without more writes.
+      await tester.tap(find.byKey(const ValueKey('work-row-job-500')));
+      await tester.pumpAndSettle();
+      expect(service.createdBatches, needsContinuation ? 1 : 0);
+      expect(service.createdUnits, needsContinuation || empty ? 1 : 0);
+    });
+  }
+
   testWidgets('work history numbers real inspections instead of units',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1100, 760));
@@ -667,4 +731,98 @@ class _FakeWorkflowService implements ProductionWorkflowService {
     required bool canBlock,
     required bool canUnblock,
   }) async {}
+}
+
+class _ContinuationWorkflowService extends _FakeWorkflowService {
+  final List<ProductionBatch> batches = [];
+  int createdBatches = 0;
+  int createdUnits = 0;
+
+  _ContinuationWorkflowService(
+      {required String owner, required bool empty, required bool missing}) {
+    if (missing) return;
+    batches.add(_batch('batch-old', 1, 'other', units: [
+      _unit('unit-old', 'batch-old', 1),
+    ]));
+    if (!missing) {
+      batches.add(_batch('batch-current', 2, owner,
+          units: empty
+              ? []
+              : [
+                  _unit('unit-current', 'batch-current', 2),
+                ]));
+    }
+  }
+
+  ProductionBatch _batch(String id, int number, String owner,
+          {List<ProductionWorkUnit> units = const []}) =>
+      ProductionBatch(
+        id: id,
+        number: number,
+        employeeUserId: owner,
+        employeeName: owner,
+        reason: 'Проверка',
+        machine: 'Станок',
+        material: 'Бумага',
+        format: 'А4',
+        inks: 'CMYK',
+        createdAt: DateTime.utc(2026, 11, number),
+        units: units,
+      );
+
+  ProductionWorkUnit _unit(String id, String batchId, int batchNumber) =>
+      ProductionWorkUnit(
+        id: id,
+        batchId: batchId,
+        batchNumber: batchNumber,
+        number: 1,
+        type: ProductionUnitType.stack,
+        state: ProductionUnitState.checking,
+        inspectionCount: 0,
+        attemptCount: 0,
+        latestScore: null,
+        createdAt: DateTime.utc(2026, 11, 1),
+      );
+
+  @override
+  Future<ProductionWorkDetail> loadWork(String jobId) async =>
+      ProductionWorkDetail(
+          summary: work,
+          blocks: const [],
+          history: const [],
+          batches: List.of(batches));
+
+  @override
+  Future<String> createBatch(
+      {required String jobId,
+      String? employeeUserId,
+      required String reason,
+      String machine = '',
+      String material = '',
+      String format = '',
+      String inks = ''}) async {
+    expect(employeeUserId, 'masha');
+    expect(machine, batches.isEmpty ? '' : 'Станок');
+    expect(material, batches.isEmpty ? '' : 'Бумага');
+    expect(format, batches.isEmpty ? '' : 'А4');
+    expect(inks, batches.isEmpty ? '' : 'CMYK');
+    createdBatches++;
+    batches.add(_batch('batch-continuation', 3, employeeUserId!));
+    return 'batch-continuation';
+  }
+
+  @override
+  Future<String> createUnit(
+      {required String batchId, required ProductionUnitType type}) async {
+    final index = batches.indexWhere((batch) => batch.id == batchId);
+    final batch = batches[index];
+    // Reproduces the server's P0001 restriction for a foreign batch.
+    if (batch.employeeUserId != 'masha') {
+      throw StateError('P0001: create a new continuation batch');
+    }
+    createdUnits++;
+    batches[index] = _batch(batch.id, batch.number, batch.employeeUserId,
+        units: [_unit('unit-new', batch.id, batch.number)]);
+    return 'unit-new';
+  }
 }
