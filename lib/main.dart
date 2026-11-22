@@ -220,8 +220,9 @@ class _GuestComparisonShellState extends State<GuestComparisonShell> {
       body: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final panelWidth =
-                (constraints.maxWidth - 24).clamp(280.0, 520.0).toDouble();
+            final panelWidth = (constraints.maxWidth - 24)
+                .clamp(0.0, constraints.maxWidth)
+                .toDouble();
             return Stack(
               children: [
                 Positioned.fill(
@@ -1167,8 +1168,11 @@ class _MainShellState extends State<MainShell> {
       body: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final panelWidth =
-                (constraints.maxWidth - 24).clamp(280.0, 620.0).toDouble();
+            final panelWidth = _sidePanel == _WorkspaceSidePanelKind.settings
+                ? (constraints.maxWidth - 24)
+                    .clamp(0.0, constraints.maxWidth)
+                    .toDouble()
+                : (constraints.maxWidth - 24).clamp(280.0, 620.0).toDouble();
             final overlayInset = constraints.maxWidth < 760 ? 10.0 : 28.0;
             return Stack(
               children: [

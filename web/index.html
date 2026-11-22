@@ -41,7 +41,36 @@
     For more details:
     * https://docs.flutter.dev/platform-integration/web/initialization
   -->
-  <script src="flutter_bootstrap.js" async></script>
+  <script>
+    (async function startApplication() {
+      const revision = 'calibration-20261122-11';
+      // Local development only: retire a Flutter worker installed by an older build.
+      if (['localhost', '127.0.0.1'].includes(location.hostname) && 'serviceWorker' in navigator) {
+        try {
+          const scope = new URL('.', document.baseURI).href;
+          for (const registration of await navigator.serviceWorker.getRegistrations()) {
+            const worker = registration.active || registration.waiting || registration.installing;
+            if (registration.scope === scope && worker && new URL(worker.scriptURL).pathname.endsWith('/flutter_service_worker.js')) {
+              await registration.unregister();
+            }
+          }
+          const controller = navigator.serviceWorker.controller;
+          const key = 'flutter-dev-refresh-' + revision;
+          if (controller && new URL(controller.scriptURL).pathname.endsWith('/flutter_service_worker.js') && !sessionStorage.getItem(key)) {
+            sessionStorage.setItem(key, '1');
+            location.reload();
+            return;
+          }
+        } catch (error) {
+          console.warn('Could not refresh the local Flutter loader:', error);
+        }
+      }
+      const loader = document.createElement('script');
+      loader.src = 'flutter_bootstrap.js?revision=' + revision;
+      loader.async = true;
+      document.body.appendChild(loader);
+    })();
+  </script>
   <script>
     // Ctrl+колесо мыши предназначен для зума картинок внутри приложения
     // (InteractiveViewer), а не для зума всей страницы браузером —

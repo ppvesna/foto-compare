@@ -9,6 +9,38 @@ import 'package:photo_compare/screens/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets(
+      'camera section directly shows profiles without an extra opening step',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsScreen(
+      initialSection: 4,
+      organizationAccess: OrganizationAccess.personal(),
+      onAccessChanged: () async {},
+      entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+    ))));
+    await tester.pumpAndSettle();
+    expect(find.text('Профили камер'), findsOneWidget);
+    expect(find.text('Создать профиль'), findsOneWidget);
+    expect(find.text('Открыть профили камер'), findsNothing);
+    await tester.tap(find.text('Создать профиль'));
+    await tester.pumpAndSettle();
+    expect(find.text('Название профиля'), findsOneWidget);
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Название профиля'), 'Стенд');
+    await tester.tap(find.text('Цвет'));
+    await tester.pumpAndSettle();
+    expect(find.text('Изменения не сохранены'), findsOneWidget);
+    await tester.tap(find.text('Продолжить заполнение'));
+    await tester.pumpAndSettle();
+    expect(find.text('Стенд'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('owner adds a nickname to the current account profile',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1440, 1000));

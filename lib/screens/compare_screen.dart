@@ -15,6 +15,7 @@ import '../features/capture/capture.dart';
 import '../features/color_analysis/color_analysis.dart';
 import '../features/organization/organization.dart';
 import '../features/production/production.dart';
+import '../widgets/selection_outline.dart';
 import '../widgets/workspace_photo_background.dart';
 import '../widgets/xp_widgets.dart';
 import '../widgets/pixel_text.dart';
@@ -7715,25 +7716,31 @@ class _CompareScreenState extends State<CompareScreen> {
                               imageSize: _pointProbe!.imageSize,
                             ),
                           ),
-                        if (_loupeDraftRect != null || _areaLoupe != null)
-                          CustomPaint(
-                            painter: _LoupeSelectionPainter(
-                              normalized:
-                                  _loupeDraftRect ?? _areaLoupe!.normalizedRect,
-                              imageSize: _loupeImageSize ??
-                                  _areaLoupe?.imageSize ??
-                                  Size.zero,
-                              active: _loupeDraftRect != null,
-                            ),
-                          ),
                       ],
                     ),
                   ),
+                  if (_loupeDraftRect != null || _areaLoupe != null)
+                    Positioned.fill(
+                      key: const ValueKey('loupe-outline-layer'),
+                      child: SelectionOutline(
+                        key: const ValueKey('loupe-selection-outline'),
+                        normalized:
+                            _loupeDraftRect ?? _areaLoupe!.normalizedRect,
+                        imageSize: _loupeImageSize ??
+                            _areaLoupe?.imageSize ??
+                            Size.zero,
+                        controller: ctrl,
+                        color: Colors.white,
+                        strokeWidth: 2,
+                      ),
+                    ),
                   if (refBase != null &&
                       cmpBase != null &&
                       (_inspectionTool == _InspectionTool.loupe ||
                           _loupeDragStart != null))
                     Positioned.fill(
+                      // Keep the recognizer alive when the outline is inserted.
+                      key: const ValueKey('loupe-input-layer'),
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onPanStart: (details) => _startAreaLoupeSelection(
@@ -7866,26 +7873,28 @@ class _CompareScreenState extends State<CompareScreen> {
       final calibrationProfile = _cameraCalibrationProfile;
       final calibrationModel = calibrationProfile?.model;
       if (calibrationProfile?.enabled == true && calibrationModel != null) {
-        final calibratedRefLab = calibrationModel.labForRgb(
-          refMeasurement.red,
-          refMeasurement.green,
-          refMeasurement.blue,
-        );
-        final calibratedCmpLab = calibrationModel.labForRgb(
-          cmpMeasurement.red,
-          cmpMeasurement.green,
-          cmpMeasurement.blue,
-        );
-        refLab = LabColor(
-          calibratedRefLab.l,
-          calibratedRefLab.a,
-          calibratedRefLab.b,
-        );
-        cmpLab = LabColor(
-          calibratedCmpLab.l,
-          calibratedCmpLab.a,
-          calibratedCmpLab.b,
-        );
+        if (calibrationModel.hasLab) {
+          final calibratedRefLab = calibrationModel.labForRgb(
+            refMeasurement.red,
+            refMeasurement.green,
+            refMeasurement.blue,
+          );
+          final calibratedCmpLab = calibrationModel.labForRgb(
+            cmpMeasurement.red,
+            cmpMeasurement.green,
+            cmpMeasurement.blue,
+          );
+          refLab = LabColor(
+            calibratedRefLab.l,
+            calibratedRefLab.a,
+            calibratedRefLab.b,
+          );
+          cmpLab = LabColor(
+            calibratedCmpLab.l,
+            calibratedCmpLab.a,
+            calibratedCmpLab.b,
+          );
+        }
         final calibratedRefDensity = calibrationModel.densityForRgb(
           refMeasurement.red,
           refMeasurement.green,
@@ -7897,7 +7906,8 @@ class _CompareScreenState extends State<CompareScreen> {
           cmpMeasurement.blue,
         );
         final calibratedDensityReady =
-            calibrationModel.validationDensityMae != null;
+            calibrationModel.densityAnchors != null ||
+                calibrationModel.validationDensityMae != null;
         if (calibratedDensityReady && calibratedRefDensity != null) {
           refDensity = OpticalDensityMeasurement(
             cyan: calibratedRefDensity.c,
@@ -9066,67 +9076,6 @@ class _ProbePointPainter extends CustomPainter {
   bool shouldRepaint(covariant _ProbePointPainter oldDelegate) {
     return oldDelegate.normalized != normalized ||
         oldDelegate.imageSize != imageSize;
-  }
-}
-
-class _LoupeSelectionPainter extends CustomPainter {
-  final Rect normalized;
-  final Size imageSize;
-  final bool active;
-
-  const _LoupeSelectionPainter({
-    required this.normalized,
-    required this.imageSize,
-    required this.active,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (imageSize == Size.zero) return;
-    final imageRect = _containedRect(size, imageSize);
-    final rect = Rect.fromLTRB(
-      imageRect.left + normalized.left * imageRect.width,
-      imageRect.top + normalized.top * imageRect.height,
-      imageRect.left + normalized.right * imageRect.width,
-      imageRect.top + normalized.bottom * imageRect.height,
-    );
-    if (rect.width <= 1 || rect.height <= 1) return;
-
-    final fill = Paint()
-      ..color = (active ? AppTheme.blue : const Color(0xFF1D6E68))
-          .withValues(alpha: 0.13)
-      ..style = PaintingStyle.fill;
-    final outer = Paint()
-      ..color = Colors.black
-      ..strokeWidth = 3
-      ..style = PaintingStyle.stroke;
-    final inner = Paint()
-      ..color = active ? Colors.white : const Color(0xFFBFFFF8)
-      ..strokeWidth = 1.4
-      ..style = PaintingStyle.stroke;
-    canvas.drawRect(rect, fill);
-    canvas.drawRect(rect, outer);
-    canvas.drawRect(rect, inner);
-  }
-
-  Rect _containedRect(Size box, Size image) {
-    if (box.width <= 0 ||
-        box.height <= 0 ||
-        image.width <= 0 ||
-        image.height <= 0) {
-      return Offset.zero & box;
-    }
-    final scale = min(box.width / image.width, box.height / image.height);
-    final w = image.width * scale;
-    final h = image.height * scale;
-    return Rect.fromLTWH((box.width - w) / 2, (box.height - h) / 2, w, h);
-  }
-
-  @override
-  bool shouldRepaint(covariant _LoupeSelectionPainter oldDelegate) {
-    return oldDelegate.normalized != normalized ||
-        oldDelegate.imageSize != imageSize ||
-        oldDelegate.active != active;
   }
 }
 

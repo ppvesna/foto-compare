@@ -93,11 +93,11 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   int _section = 1;
+  final _cameraScreenKey = GlobalKey<CameraCalibrationScreenState>();
   double _quality = 96;
   bool _aiEnabled = false;
   bool _history = true;
   bool _notify = true;
-  bool _cameraAutoWhite = true;
   bool _barcodeEnabled = true;
   bool _barcodeValueMatch = true;
   bool _ocrEnabled = true;
@@ -112,7 +112,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   ColorMeasurementSettings _colorMeasurementSettings =
       ColorMeasurementSettings.defaults;
   CameraCaptureSettings _cameraCaptureSettings = CameraCaptureSettings.defaults;
-  CameraCalibrationProfile? _cameraCalibrationProfile;
   StorageSettings _storageSettings = StorageSettings.defaults;
   CloudConnection _cloudConnection = CloudConnection.disconnected;
   bool _cloudConnectionChecking = false;
@@ -197,7 +196,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _SettingsSection('Доступ', 'план, роль и лимиты'),
     _SettingsSection('Тариф и оплата', 'срок, сумма и реквизиты'),
     _SettingsSection('Организация', 'команда и заказчики'),
-    _SettingsSection('Камера', 'захват с ноутбука или USB'),
+    _SettingsSection('Камера', 'профили рабочих мест'),
     _SettingsSection('Калибровка', 'точки, лупа и магнит'),
     _SettingsSection('Цвет', 'CMYK точки и Delta E'),
     _SettingsSection('Условия печати', 'машина, материал и профиль'),
@@ -218,7 +217,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _loadCompareSettings();
     _loadColorMeasurementSettings();
     _loadCameraCaptureSettings();
-    _loadCameraCalibrationProfile();
     _loadStorageSettings();
     _loadCloudConnection();
     _loadCheckUsage();
@@ -436,11 +434,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) setState(() => _cameraCaptureSettings = settings);
   }
 
-  Future<void> _loadCameraCalibrationProfile() async {
-    final profile = await CameraCalibrationProfileService.loadActive();
-    if (mounted) setState(() => _cameraCalibrationProfile = profile);
-  }
-
   Future<void> _loadStorageSettings() async {
     final settings = await StorageSettingsService.load(scope: _storageScope);
     if (mounted) setState(() => _storageSettings = settings);
@@ -590,7 +583,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final item = _sections[index];
     final selected = _section == index;
     return InkWell(
-      onTap: () {
+      onTap: () async {
+        if (_section == 4 && index != 4) {
+          final canLeave =
+              await _cameraScreenKey.currentState?.confirmLeave() ?? true;
+          if (!canLeave || !mounted) return;
+        }
         setState(() => _section = index);
         if (index == 0) {
           _loadAccountProfile();
@@ -636,6 +634,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _sectionBody() {
+    if (_section == 4) {
+      return CameraCalibrationScreen(
+        key: _cameraScreenKey,
+        captureSettings: _cameraCaptureSettings,
+        cameraName: _cameraMode,
+        resolution: _captureResolution,
+        onClose: () => setState(() => _section = 1),
+      );
+    }
     return Column(
       children: [
         Expanded(
@@ -648,7 +655,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (_section == 1) _accessSection(),
                 if (_section == 2) _billingSection(),
                 if (_section == 3) _organizationSection(),
-                if (_section == 4) _cameraSection(),
                 if (_section == 5) _calibrationSection(),
                 if (_section == 6) _colorSection(),
                 if (_section == 7) _printConditionsSection(),
@@ -4128,139 +4134,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Widget _cameraSection() {
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      _settingsPanel(
-        title: 'Камера захвата',
-        child: Column(children: [
-          _optionChips(
-            label: 'Источник',
-            value: _cameraMode,
-            values: const [
-              'Встроенная камера ноутбука',
-              'USB камера',
-              'Документ-камера',
-              'Ручная загрузка файла',
-            ],
-            onSelect: (v) => setState(() => _cameraMode = v),
-          ),
-          _optionChips(
-            label: 'Разрешение',
-            value: _captureResolution,
-            values: const ['1920 x 1080', '2560 x 1440', '3840 x 2160'],
-            onSelect: (v) => setState(() => _captureResolution = v),
-          ),
-          _optionChips(
-            label: 'Освещение при съёмке',
-            value: _cameraCaptureSettings.lighting.label,
-            values: CameraLighting.values.map((value) => value.label).toList(),
-            onSelect: (value) => setState(() {
-              _cameraCaptureSettings = _cameraCaptureSettings.copyWith(
-                lighting: CameraLighting.values.firstWhere(
-                  (lighting) => lighting.label == value,
-                ),
-              );
-            }),
-          ),
-          _optionChips(
-            label: 'Оптический фильтр',
-            value: _cameraCaptureSettings.opticalFilter.label,
-            values:
-                CameraOpticalFilter.values.map((value) => value.label).toList(),
-            onSelect: (value) => setState(() {
-              _cameraCaptureSettings = _cameraCaptureSettings.copyWith(
-                opticalFilter: CameraOpticalFilter.values.firstWhere(
-                  (filter) => filter.label == value,
-                ),
-              );
-            }),
-          ),
-          _toggleRow(
-            'Авто баланс белого',
-            'для старта включен; позже добавим ручную калибровку по серой карте',
-            _cameraAutoWhite,
-            (v) => setState(() => _cameraAutoWhite = v),
-          ),
-          _numberGrid(const [
-            _NumberSpec('Экспозиция EV', '0.0'),
-            _NumberSpec('Температура K', '5000'),
-            _NumberSpec('ISO', '100'),
-            _NumberSpec('Резкость минимум', '120'),
-          ]),
-        ]),
-      ),
-      const SizedBox(height: 10),
-      _settingsPanel(
-        title: 'Калибровочный профиль',
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (_cameraCalibrationProfile == null)
-              const Text(
-                'Профиль ещё не создан. Мастер свяжет RGB фотографии с приборными L*a*b* и Dc/Dm/Dy/Dk.',
-                style: TextStyle(fontSize: 11, height: 1.35),
-              )
-            else ...[
-              _infoRow('Профиль', _cameraCalibrationProfile!.name),
-              _infoRow(
-                'Поля',
-                'учебных ${_cameraCalibrationProfile!.trainingPatchCount} · '
-                    'проверочных ${_cameraCalibrationProfile!.validationPatchCount}',
-              ),
-              _infoRow(
-                'Статус',
-                _cameraCalibrationProfile!.model == null
-                    ? 'черновик'
-                    : _cameraCalibrationProfile!.validationPatchCount == 0
-                        ? 'рассчитан, не проверен'
-                        : 'рассчитан и проверен',
-              ),
-              _infoRow(
-                'Применение',
-                _cameraCalibrationProfile!.enabled
-                    ? 'включён для контрольной точки'
-                    : 'выключен',
-              ),
-            ],
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: FilledButton.icon(
-                key: const ValueKey('open-camera-calibration'),
-                onPressed: () async {
-                  await Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => CameraCalibrationScreen(
-                        captureSettings: _cameraCaptureSettings,
-                        cameraName: _cameraMode,
-                        resolution: _captureResolution,
-                      ),
-                    ),
-                  );
-                  await _loadCameraCalibrationProfile();
-                },
-                icon: const Icon(Icons.tune),
-                label: Text(
-                  _cameraCalibrationProfile == null
-                      ? 'Начать калибровку'
-                      : 'Открыть калибровку',
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-      const SizedBox(height: 10),
-      _notePanel(
-        'Освещение и фильтр описывают условия получения готового изображения и записываются в протокол. Они не изменяют пиксели и не пересчитывают Lab программно.',
-      ),
-      const SizedBox(height: 10),
-      _notePanel(
-        'Для Chrome надо будет отдельно подключить выбор устройств через getUserMedia: список камер, проверка доступа, live-preview и контроль света.',
-      ),
-    ]);
-  }
-
   Widget _calibrationSection() {
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       _settingsPanel(
@@ -5737,7 +5610,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _aiEnabled = false;
       _history = true;
       _notify = true;
-      _cameraAutoWhite = true;
       _barcodeEnabled = true;
       _barcodeValueMatch = true;
       _ocrEnabled = true;
