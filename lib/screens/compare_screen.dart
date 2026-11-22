@@ -2798,10 +2798,56 @@ class _CompareScreenState extends State<CompareScreen> {
     }
   }
 
+  _SampleLedgerEntry? get _currentSampleMenuEntry {
+    final protocolId = _activeProtocolId;
+    if (protocolId == null) return null;
+    return _sampleLedgerEntries(CheckHistoryService.checks.value)
+        .where((entry) =>
+            entry.protocol?.id == protocolId ||
+            entry.attempts.lastOrNull?.protocolId == protocolId)
+        .firstOrNull;
+  }
+
+  List<ProductionInspectionDecision> _sampleDecisionActions(
+    _SampleLedgerEntry entry,
+  ) {
+    final attempt = entry.attempts.lastOrNull;
+    if (!_isInspectionSpecialist ||
+        attempt == null ||
+        widget.productionWorkflowService == null) {
+      return const [];
+    }
+    return switch (_sampleLedgerDecision(entry)) {
+      'checking' || 'pending' => const [
+          ProductionInspectionDecision.approved,
+          ProductionInspectionDecision.blocked,
+        ],
+      'blocked' => attempt.recheckedAfterBlock
+          ? const [ProductionInspectionDecision.approved]
+          : const [],
+      _ => const [ProductionInspectionDecision.blocked],
+    };
+  }
+
   Future<void> _handleModeMenu(
     _WorkspaceView view,
     String value,
   ) async {
+    if (view == _WorkspaceView.sample && value.startsWith('sample-')) {
+      final entry = _currentSampleMenuEntry;
+      if (entry == null || entry.attempts.isEmpty) return;
+      if (value == 'sample-retry') {
+        await _prepareSampleRetry(entry);
+      } else {
+        final decision = value == 'sample-approve'
+            ? ProductionInspectionDecision.approved
+            : ProductionInspectionDecision.blocked;
+        if (!_comparing && _sampleDecisionActions(entry).contains(decision)) {
+          await _decideSample(entry.sampleNo, entry.attempts.last, decision);
+        }
+      }
+      return;
+    }
     switch (value) {
       case 'replace':
         if (view == _WorkspaceView.sample && _isRepeatingSample) {
@@ -3070,6 +3116,8 @@ class _CompareScreenState extends State<CompareScreen> {
             : null;
     final enabled = _calStep == 0 || calibrationView == view;
     final menuEnabled = _calStep == 0 && !_comparing && !_imageBusy;
+    final sampleEntry =
+        view == _WorkspaceView.sample ? _currentSampleMenuEntry : null;
     return Tooltip(
       message: label,
       child: AnimatedContainer(
@@ -3150,6 +3198,36 @@ class _CompareScreenState extends State<CompareScreen> {
                           : _cmpImg != null,
                       child: const Text('Изменить рамку'),
                     ),
+                    if (sampleEntry != null &&
+                        _isInspectionSpecialist &&
+                        sampleEntry.attempts.isNotEmpty) ...[
+                      const PopupMenuDivider(),
+                      PopupMenuItem<String>(
+                        enabled: false,
+                        child: Text(
+                            'Действия с образцом №${sampleEntry.sampleNo}'),
+                      ),
+                      PopupMenuItem(
+                        key: const ValueKey('sample-menu-retry'),
+                        value: 'sample-retry',
+                        enabled: _canPrepareSampleRetry,
+                        child: const Text('Проверить ещё раз'),
+                      ),
+                      for (final decision
+                          in _sampleDecisionActions(sampleEntry))
+                        PopupMenuItem(
+                          key: ValueKey('sample-menu-${decision.name}'),
+                          value:
+                              decision == ProductionInspectionDecision.approved
+                                  ? 'sample-approve'
+                                  : 'sample-block',
+                          enabled: !_productionDecisionBusy && !_comparing,
+                          child: Text(
+                              decision == ProductionInspectionDecision.approved
+                                  ? 'Допустить'
+                                  : 'Заблокировать'),
+                        ),
+                    ],
                     if (view == _WorkspaceView.reference) ...[
                       const PopupMenuDivider(),
                       const PopupMenuItem(
@@ -5280,18 +5358,9 @@ class _CompareScreenState extends State<CompareScreen> {
     final label = _inspectionDecisionLabel(status);
     final color = _inspectionDecisionColor(status);
     final attempt = entry.attempts.lastOrNull;
-    final canDecide = _isInspectionSpecialist &&
-        attempt != null &&
-        widget.productionWorkflowService != null;
-    final pending = status == 'checking' || status == 'pending';
-    final action = !canDecide || pending
-        ? null
-        : status == 'blocked'
-            ? (attempt.recheckedAfterBlock
-                ? ProductionInspectionDecision.approved
-                : null)
-            : ProductionInspectionDecision.blocked;
-    final chooseDecision = canDecide && pending;
+    final actions = _sampleDecisionActions(entry);
+    final chooseDecision = actions.length == 2;
+    final action = chooseDecision ? null : actions.firstOrNull;
     final actionable = chooseDecision || action != null;
     final actionLabel = action == ProductionInspectionDecision.approved
         ? 'Допустить'
@@ -5331,7 +5400,7 @@ class _CompareScreenState extends State<CompareScreen> {
       color: color.withValues(alpha: actionable ? 0.16 : 0.09),
       shape: shape,
       clipBehavior: Clip.antiAlias,
-      child: chooseDecision
+      child: chooseDecision && attempt != null
           ? PopupMenuButton<ProductionInspectionDecision>(
               key: ValueKey('sample-decision-${entry.key}'),
               tooltip: 'Назначить решение',
