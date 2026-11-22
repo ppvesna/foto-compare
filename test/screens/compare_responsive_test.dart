@@ -241,6 +241,8 @@ void main() {
         referenceId:
             DateTime(2026, 11, 2, 10, 5).microsecondsSinceEpoch.toString(),
         referenceLabel: 'Эталон 1',
+        cameraProfileId: 'camera-3',
+        cameraProfileName: 'Камера Пети',
         sampleLabel: 'Отпечаток 5',
         sampleNo: 5,
         labMatch: null,
@@ -304,9 +306,11 @@ void main() {
     expect(find.text('Проверен'), findsNWidgets(2));
     expect(find.text('Статус'), findsOneWidget);
     expect(find.text('№4'), findsOneWidget);
-    expect(find.text('—'), findsOneWidget);
+    expect(find.text('—'), findsNWidgets(2));
     expect(find.text('10:05 02.11.2026'), findsOneWidget);
     expect(find.text('Время проверки'), findsOneWidget);
+    expect(find.text('Камера'), findsOneWidget);
+    expect(find.text('Камера Пети'), findsOneWidget);
     expect(find.text('10:20 02.11.2026'), findsOneWidget);
     expect(find.text('10:15 02.11.2026'), findsOneWidget);
     expect(find.text('Заблокирован'), findsOneWidget);
@@ -682,6 +686,37 @@ void main() {
       find.byKey(const ValueKey('workspace-mode-comparison-menu')),
       findsOneWidget,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'sample menu opens camera profile selection without changing history',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CompareScreen(
+          entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+          organizationAccess: OrganizationAccess.legacyPersonal(),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final history = List<CheckProtocol>.of(CheckHistoryService.checks.value);
+    await tester.tap(find.byKey(const ValueKey('workspace-mode-sample-menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('Сменить профиль камеры'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('sample-menu-camera-profile')));
+    await tester.pumpAndSettle();
+    expect(find.text('Профиль камеры'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sample-camera-none')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('sample-camera-none')));
+    await tester.pumpAndSettle();
+    expect(find.text('Профиль камеры'), findsNothing);
+    expect(CheckHistoryService.checks.value, history);
     expect(tester.takeException(), isNull);
   });
 

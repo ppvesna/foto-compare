@@ -24,6 +24,8 @@ class CheckProtocol {
   final String deltaEFormula;
   final String captureLighting;
   final String captureFilter;
+  final String cameraProfileId;
+  final String cameraProfileName;
   final double apertureMm;
   final bool aiAnalysisPerformed;
   final String aiVerdict;
@@ -59,6 +61,8 @@ class CheckProtocol {
     this.deltaEFormula = 'ΔE*76',
     this.captureLighting = 'D65',
     this.captureFilter = 'Без фильтра',
+    this.cameraProfileId = '',
+    this.cameraProfileName = '',
     this.apertureMm = 2,
     this.aiAnalysisPerformed = false,
     this.aiVerdict = '',
@@ -97,6 +101,8 @@ class CheckProtocol {
         captureFilter: json['captureFilter'] as String? ??
             json['measurementCondition'] as String? ??
             'Без фильтра',
+        cameraProfileId: json['cameraProfileId'] as String? ?? '',
+        cameraProfileName: json['cameraProfileName'] as String? ?? '',
         apertureMm: (json['apertureMm'] as num?)?.toDouble() ?? 2,
         aiAnalysisPerformed: json['aiAnalysisPerformed'] as bool? ?? false,
         aiVerdict: json['aiVerdict'] as String? ?? '',
@@ -139,6 +145,8 @@ class CheckProtocol {
         'deltaEFormula': deltaEFormula,
         'captureLighting': captureLighting,
         'captureFilter': captureFilter,
+        'cameraProfileId': cameraProfileId,
+        'cameraProfileName': cameraProfileName,
         'apertureMm': apertureMm,
         'aiAnalysisPerformed': aiAnalysisPerformed,
         'aiVerdict': aiVerdict,

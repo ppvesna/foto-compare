@@ -75,6 +75,8 @@ void main() {
     final decidedAt = DateTime.utc(2026, 11, 2, 11, 45);
     final protocol = CheckProtocol(
       id: 'decision',
+      cameraProfileId: 'camera-3',
+      cameraProfileName: 'Рабочее место Пети',
       createdAt: DateTime.utc(2026, 11, 2, 11, 40),
       score: 82,
       verdict: 'Стоп',
@@ -90,6 +92,13 @@ void main() {
 
     final restored = CheckProtocol.fromJson(protocol.toJson());
 
+    expect(restored.cameraProfileId, 'camera-3');
+    expect(restored.cameraProfileName, 'Рабочее место Пети');
+    final legacy = protocol.toJson()
+      ..remove('cameraProfileId')
+      ..remove('cameraProfileName');
+    expect(CheckProtocol.fromJson(legacy).cameraProfileName, isEmpty);
+    expect(CheckProtocol.fromJson(legacy).cameraProfileId, isEmpty);
     expect(restored.inspectionDecision, 'blocked');
     expect(restored.inspectionDecisionNote, 'Полоса по краю');
     expect(restored.inspectionDecisionAt, decidedAt);

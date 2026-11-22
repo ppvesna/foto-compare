@@ -318,6 +318,7 @@ class _CompareScreenState extends State<CompareScreen> {
       ColorMeasurementSettings.defaults;
   CameraCaptureSettings _cameraCaptureSettings = CameraCaptureSettings.defaults;
   CameraCalibrationProfile? _cameraCalibrationProfile;
+  CameraCalibrationProfile? _comparisonCameraProfile;
 
   @override
   void initState() {
@@ -1368,6 +1369,7 @@ class _CompareScreenState extends State<CompareScreen> {
 
   void _clearComputedResultState() {
     _comparing = false;
+    _comparisonCameraProfile = null;
     _result = null;
     _compareStatus = null;
     _compareSteps.clear();
@@ -1701,6 +1703,9 @@ class _CompareScreenState extends State<CompareScreen> {
         .toList();
     setState(() {
       _comparing = true;
+      final profile = _cameraCalibrationProfile;
+      _comparisonCameraProfile =
+          profile?.enabled == true && profile?.model != null ? profile : null;
       _workspaceView = _WorkspaceView.comparison;
       _inspectionTool = null;
       _aiResult = null;
@@ -2191,6 +2196,8 @@ class _CompareScreenState extends State<CompareScreen> {
       deltaEFormula: _measurementSettings.deltaEFormula.shortLabel,
       captureLighting: _cameraCaptureSettings.lighting.label,
       captureFilter: _cameraCaptureSettings.opticalFilter.label,
+      cameraProfileId: _comparisonCameraProfile?.id ?? '',
+      cameraProfileName: _comparisonCameraProfile?.name ?? '',
       apertureMm: _measurementSettings.aperture.diameterMm,
       aiAnalysisPerformed: _aiResult != null,
       aiVerdict: _aiResult?.verdict ?? '',
@@ -2829,6 +2836,118 @@ class _CompareScreenState extends State<CompareScreen> {
     };
   }
 
+  Future<void> _chooseSampleCameraProfile() async {
+    final profilesFuture = CameraCalibrationProfileService.loadAll(
+      requireRemote: true,
+    );
+    var saving = false;
+    String? error;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, updateDialog) {
+          Future<void> select(String? id) async {
+            if (saving) return;
+            updateDialog(() {
+              saving = true;
+              error = null;
+            });
+            try {
+              await CameraCalibrationProfileService.setActive(id);
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
+            } catch (_) {
+              if (dialogContext.mounted) {
+                updateDialog(() {
+                  saving = false;
+                  error = 'Не удалось сменить профиль. Попробуйте ещё раз.';
+                });
+              }
+            }
+          }
+
+          return PopScope(
+            canPop: !saving,
+            child: AlertDialog(
+              title: const Text('Профиль камеры'),
+              content: SizedBox(
+                width: 420,
+                height:
+                    min(360, max(120, MediaQuery.sizeOf(context).height - 260)),
+                child: FutureBuilder<List<CameraCalibrationProfile>>(
+                  future: profilesFuture,
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState != ConnectionState.done) {
+                      return const SizedBox(
+                        height: 80,
+                        child: Center(child: CircularProgressIndicator()),
+                      );
+                    }
+                    if (snapshot.hasError) {
+                      return const Text('Не удалось загрузить профили камеры.');
+                    }
+                    final activeId = CameraCalibrationProfileService
+                        .activeProfileNotifier.value?.id;
+                    final profiles = snapshot.data ?? const [];
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Выбор для следующих измерений. Сохранённые проверки не изменятся.',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(height: 8),
+                        Flexible(
+                          child: ListView(
+                            shrinkWrap: true,
+                            children: [
+                              ListTile(
+                                key: const ValueKey('sample-camera-none'),
+                                enabled: !saving,
+                                title: const Text('Без профиля'),
+                                trailing: activeId == null
+                                    ? const Icon(Icons.check)
+                                    : null,
+                                onTap: () => select(null),
+                              ),
+                              for (final profile in profiles)
+                                ListTile(
+                                  key: ValueKey('sample-camera-${profile.id}'),
+                                  enabled: !saving && profile.model != null,
+                                  title: Text(profile.name),
+                                  subtitle: profile.model == null
+                                      ? const Text('Профиль не заполнен')
+                                      : null,
+                                  trailing: profile.id == activeId
+                                      ? const Icon(Icons.check)
+                                      : null,
+                                  onTap: () => select(profile.id),
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (saving) const LinearProgressIndicator(),
+                        if (error != null)
+                          Text(error!,
+                              style: const TextStyle(color: Colors.red)),
+                      ],
+                    );
+                  },
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: saving ? null : () => Navigator.pop(dialogContext),
+                  child: const Text('Закрыть'),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _handleModeMenu(
     _WorkspaceView view,
     String value,
@@ -2849,6 +2968,8 @@ class _CompareScreenState extends State<CompareScreen> {
       return;
     }
     switch (value) {
+      case 'cameraProfile':
+        if (view == _WorkspaceView.sample) await _chooseSampleCameraProfile();
       case 'replace':
         if (view == _WorkspaceView.sample && _isRepeatingSample) {
           if (!await _prepareReferenceForSample() || !mounted) return;
@@ -3198,6 +3319,22 @@ class _CompareScreenState extends State<CompareScreen> {
                           : _cmpImg != null,
                       child: const Text('Изменить рамку'),
                     ),
+                    if (view == _WorkspaceView.sample)
+                      PopupMenuItem(
+                        key: const ValueKey('sample-menu-camera-profile'),
+                        value: 'cameraProfile',
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('Сменить профиль камеры'),
+                            Text(
+                              _cameraCalibrationProfile?.name ?? 'Без профиля',
+                              style: const TextStyle(
+                                  fontSize: 11, color: Colors.grey),
+                            ),
+                          ],
+                        ),
+                      ),
                     if (sampleEntry != null &&
                         _isInspectionSpecialist &&
                         sampleEntry.attempts.isNotEmpty) ...[
@@ -4890,7 +5027,7 @@ class _CompareScreenState extends State<CompareScreen> {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          const minTableWidth = 1140.0;
+          const minTableWidth = 1240.0;
           return Scrollbar(
             controller: _sampleLedgerHorizontalScroll,
             thumbVisibility: constraints.maxWidth < minTableWidth,
@@ -4950,6 +5087,7 @@ class _CompareScreenState extends State<CompareScreen> {
           _sampleLedgerCell('Эталон', flex: 5, bold: true),
           _sampleLedgerCell('Образец', flex: 3, bold: true),
           _sampleLedgerCell('Время проверки', flex: 5, bold: true),
+          _sampleLedgerCell('Камера', flex: 4, bold: true),
           _sampleLedgerCell('Сходство', flex: 3, bold: true),
           _sampleLedgerCell('AI-анализ', flex: 5, bold: true),
           _sampleLedgerCell('Этап', flex: 3, bold: true),
@@ -5032,6 +5170,12 @@ class _CompareScreenState extends State<CompareScreen> {
                           _referenceDateTimeLabel(_sampleLedgerCreatedAt(entry),
                               withTitle: false),
                           flex: 5),
+                      _sampleLedgerCell(
+                        protocol?.cameraProfileName.trim().isNotEmpty == true
+                            ? protocol!.cameraProfileName
+                            : '—',
+                        flex: 4,
+                      ),
                       _sampleLedgerCell(
                           '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
                           flex: 3),
@@ -5918,6 +6062,8 @@ class _CompareScreenState extends State<CompareScreen> {
           deltaEFormula: _measurementSettings.deltaEFormula.shortLabel,
           captureLighting: _cameraCaptureSettings.lighting.label,
           captureFilter: _cameraCaptureSettings.opticalFilter.label,
+          cameraProfileId: _comparisonCameraProfile?.id ?? '',
+          cameraProfileName: _comparisonCameraProfile?.name ?? '',
           apertureMm: _measurementSettings.aperture.diameterMm,
           aiAnalysisPerformed: _aiResult != null,
           aiVerdict: _aiResult?.verdict ?? '',
