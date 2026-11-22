@@ -1569,14 +1569,14 @@ class _CompareScreenState extends State<CompareScreen> {
     return _layoutProfile?.createdAt;
   }
 
-  String _referenceDateTimeLabel(DateTime createdAt) {
+  String _referenceDateTimeLabel(DateTime createdAt, {bool withTitle = true}) {
     final local = createdAt.toLocal();
     final date = '${local.day.toString().padLeft(2, '0')}.'
         '${local.month.toString().padLeft(2, '0')}.'
         '${local.year}';
     final time = '${local.hour.toString().padLeft(2, '0')}:'
         '${local.minute.toString().padLeft(2, '0')}';
-    return 'ЭТАЛОН $date $time';
+    return withTitle ? 'ЭТАЛОН $date $time' : '$time $date';
   }
 
   String get _referenceHudValue {
@@ -1591,7 +1591,7 @@ class _CompareScreenState extends State<CompareScreen> {
       final sameLabel = protocol.referenceId.isEmpty &&
           reference.label == protocol.referenceLabel;
       if (sameId || sameLabel) {
-        return _referenceDateTimeLabel(reference.createdAt);
+        return _referenceDateTimeLabel(reference.createdAt, withTitle: false);
       }
     }
     final sameAsCurrent = protocol.referenceId.isNotEmpty
@@ -1599,9 +1599,21 @@ class _CompareScreenState extends State<CompareScreen> {
         : protocol.referenceLabel == _savedRefLabel;
     final currentCreatedAt = _currentReferenceCreatedAt;
     if (sameAsCurrent && currentCreatedAt != null) {
-      return _referenceDateTimeLabel(currentCreatedAt);
+      return _referenceDateTimeLabel(currentCreatedAt, withTitle: false);
     }
-    return 'ЭТАЛОН';
+    // Legacy references use their creation epoch (milliseconds or microseconds)
+    // as the ID, so their timestamp remains available without the photo cache.
+    final id = protocol.referenceId;
+    if (RegExp(r'^\d{13}$|^\d{16}$').hasMatch(id)) {
+      final epoch = int.parse(id);
+      final createdAt = id.length == 16
+          ? DateTime.fromMicrosecondsSinceEpoch(epoch)
+          : DateTime.fromMillisecondsSinceEpoch(epoch);
+      if (createdAt.year >= 2000 && !createdAt.isAfter(protocol.createdAt)) {
+        return _referenceDateTimeLabel(createdAt, withTitle: false);
+      }
+    }
+    return '—';
   }
 
   int _nextSampleNumberFor({int minValue = 1}) {
@@ -2832,7 +2844,8 @@ class _CompareScreenState extends State<CompareScreen> {
         children: [
           _workspaceCommandBar(),
           Expanded(child: _hudWorkbench()),
-          if (_workspaceView != _WorkspaceView.comparison || _result == null)
+          if (_calStep != 0 ||
+              (_workspaceView == _WorkspaceView.comparison && _result == null))
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
               child: _activeParameterStrip(),
@@ -2999,7 +3012,15 @@ class _CompareScreenState extends State<CompareScreen> {
                       onTap: () => widget.onNavigate!(3),
                     ),
                   ],
-                  _workspaceOverflowMenu(),
+                  IconButton(
+                    key: const ValueKey('comparison-next-sample'),
+                    tooltip: 'Следующий образец',
+                    onPressed: _result != null && _canStartNextSample
+                        ? _startNextSample
+                        : null,
+                    style: _workspaceIconButtonStyle(),
+                    icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+                  ),
                 ],
               ),
             ),
@@ -3048,7 +3069,6 @@ class _CompareScreenState extends State<CompareScreen> {
             ? _WorkspaceView.sample
             : null;
     final enabled = _calStep == 0 || calibrationView == view;
-    final hasContextMenu = view != _WorkspaceView.comparison;
     final menuEnabled = _calStep == 0 && !_comparing && !_imageBusy;
     return Tooltip(
       message: label,
@@ -3102,7 +3122,9 @@ class _CompareScreenState extends State<CompareScreen> {
                 ),
               ),
             ),
-            if (hasContextMenu)
+            if (view == _WorkspaceView.comparison)
+              _workspaceOverflowMenu()
+            else
               SizedBox(
                 width: 26,
                 child: PopupMenuButton<String>(
@@ -3137,14 +3159,10 @@ class _CompareScreenState extends State<CompareScreen> {
                     ],
                   ],
                   child: const Center(
-                    child: Text(
-                      '⋮',
-                      style: TextStyle(
-                        fontSize: 17,
-                        height: 1,
-                        color: Color(0xFFD1DEE1),
-                        fontWeight: FontWeight.w800,
-                      ),
+                    child: Icon(
+                      Icons.more_horiz_rounded,
+                      size: 19,
+                      color: Color(0xFFD1DEE1),
                     ),
                   ),
                 ),
@@ -3189,23 +3207,11 @@ class _CompareScreenState extends State<CompareScreen> {
     final hasResult = _result != null;
     final showShortProtocol =
         widget.organizationAccess.organizationId == null && hasResult;
-    return Container(
-      width: 38,
-      height: 38,
-      margin: const EdgeInsets.only(left: 2),
-      decoration: BoxDecoration(
-        color: const Color(0x4D394F55),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0x70677F84)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x660C171A),
-            blurRadius: 5,
-            offset: Offset(0, 3),
-          ),
-        ],
-      ),
+    return SizedBox(
+      width: 26,
+      height: 36,
       child: PopupMenuButton<String>(
+        key: const ValueKey('workspace-mode-comparison-menu'),
         tooltip: 'Ещё',
         padding: EdgeInsets.zero,
         color: const Color(0xFFF7FAFC),
@@ -3230,6 +3236,12 @@ class _CompareScreenState extends State<CompareScreen> {
                     value: 'shortProtocol',
                     child: Text('Краткий протокол'),
                   ),
+                const PopupMenuDivider(),
+                const PopupMenuItem(
+                  key: ValueKey('comparison-finish'),
+                  value: 'finish',
+                  child: Text('Завершить проверку'),
+                ),
                 const PopupMenuDivider(),
                 const PopupMenuItem(
                   value: 'new',
@@ -3269,6 +3281,8 @@ class _CompareScreenState extends State<CompareScreen> {
         await _showSavedReferencePicker();
       case 'shortProtocol':
         await _showPersonalShortProtocol();
+      case 'finish':
+        _finishInspection();
       case 'new':
         _resetComparison();
     }
@@ -3295,12 +3309,6 @@ class _CompareScreenState extends State<CompareScreen> {
                 ),
               ),
             ),
-            if (_calStep == 0 && _result != null)
-              Positioned(
-                top: 12,
-                right: 72,
-                child: _currentSampleStatusHud(maxWidth: constraints.maxWidth),
-              ),
           ],
         );
       },
@@ -3351,7 +3359,7 @@ class _CompareScreenState extends State<CompareScreen> {
             key: ValueKey('active-status-value-$keyLabel'),
             text: value,
             color: color,
-            pixelSize: 1.15,
+            pixelSize: 1.5,
             uppercase: uppercase,
           ),
         ),
@@ -3428,6 +3436,7 @@ class _CompareScreenState extends State<CompareScreen> {
                       key: const ValueKey('current-status-text'),
                       text: status,
                       color: statusColor,
+                      pixelSize: 1.9,
                     ),
                   ),
                 ],
@@ -3650,13 +3659,13 @@ class _CompareScreenState extends State<CompareScreen> {
           PixelText(
             text: 'ОБРАЗЕЦ $_sampleNo',
             color: _hudGreenSecondary,
-            pixelSize: compact ? 1.05 : 1.35,
+            pixelSize: compact ? 1.35 : 1.7,
           ),
           const SizedBox(height: 6),
           PixelText(
             text: label,
             color: color,
-            pixelSize: compact ? 0.9 : 1.05,
+            pixelSize: compact ? 1.2 : 1.4,
           ),
         ],
       ),
@@ -3909,14 +3918,23 @@ class _CompareScreenState extends State<CompareScreen> {
       );
     }
 
-    Widget pointMode() {
-      final selected = _inspectionTool == _InspectionTool.point;
+    Widget inspectionMode({bool loupe = false}) {
+      final scale = _loupeMagnificationPercent();
+      final selected = loupe
+          ? _loupeDragStart != null ||
+              _areaLoupe != null ||
+              (scale - 100).abs() > 1
+          : _inspectionTool == _InspectionTool.point;
       return Expanded(
         child: Tooltip(
-          message: 'Контроль точки',
+          message: loupe
+              ? (selected ? 'Сбросить увеличение' : 'Увеличить область')
+              : 'Контроль точки',
           child: InkWell(
-            key: const ValueKey('result-mode-point'),
-            onTap: () => _toggleInspectionTool(_InspectionTool.point),
+            key: ValueKey(loupe ? 'result-loupe-control' : 'result-mode-point'),
+            onTap: loupe
+                ? _toggleAreaLoupeControl
+                : () => _toggleInspectionTool(_InspectionTool.point),
             borderRadius: BorderRadius.circular(8),
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 140),
@@ -3931,7 +3949,7 @@ class _CompareScreenState extends State<CompareScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Icon(
-                    Icons.gps_fixed,
+                    loupe ? Icons.search_rounded : Icons.gps_fixed,
                     size: 17,
                     color: selected
                         ? const Color(0xFF1F747A)
@@ -3940,7 +3958,7 @@ class _CompareScreenState extends State<CompareScreen> {
                   const SizedBox(width: 6),
                   Flexible(
                     child: Text(
-                      'Контроль точки',
+                      loupe ? 'Лупа $scale%' : 'Контроль точки',
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 11,
@@ -3949,6 +3967,74 @@ class _CompareScreenState extends State<CompareScreen> {
                         color: selected
                             ? const Color(0xFF195F64)
                             : AppTheme.graphiteSoft,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget aiMode() {
+      final enabled = !_aiLoading &&
+          !_comparing &&
+          _activeProtocolId != null &&
+          (_refAligned ?? _refImg) != null &&
+          (_cmpAligned ?? _cmpImg) != null;
+      final color = _aiLoading
+          ? const Color(0xFF195F64)
+          : enabled
+              ? AppTheme.graphiteSoft
+              : const Color(0xFF9AA8AD);
+      return Expanded(
+        child: Tooltip(
+          message: _aiLoading
+              ? 'AI анализирует изображения'
+              : _aiResult == null
+                  ? 'Запустить AI-анализ'
+                  : 'Повторить AI-анализ',
+          child: InkWell(
+            key: const ValueKey('result-mode-ai'),
+            onTap: enabled ? _runAiAnalysis : null,
+            borderRadius: BorderRadius.circular(8),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              height: 36,
+              margin: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 2),
+              padding: const EdgeInsets.symmetric(horizontal: 5),
+              decoration: BoxDecoration(
+                color:
+                    _aiLoading ? const Color(0xFFBEDDE0) : Colors.transparent,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (_aiLoading)
+                    SizedBox(
+                      width: 17,
+                      height: 17,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: color,
+                      ),
+                    )
+                  else
+                    Icon(Icons.auto_awesome_outlined, size: 17, color: color),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      _aiLoading ? 'AI · проверка…' : 'AI-анализ',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight:
+                            _aiLoading ? FontWeight.w800 : FontWeight.w600,
+                        color: color,
                       ),
                     ),
                   ),
@@ -3997,130 +4083,16 @@ class _CompareScreenState extends State<CompareScreen> {
                 'Наложение эталона и образца',
                 Icons.layers_outlined,
               ),
-              pointMode(),
+              inspectionMode(),
+              AnimatedBuilder(
+                animation: _resultCmpCtrl,
+                builder: (context, _) => inspectionMode(loupe: true),
+              ),
+              aiMode(),
             ],
           ),
         ),
       ),
-    );
-  }
-
-  Widget _comparisonResultToolbar() {
-    return AnimatedBuilder(
-      animation: _resultCmpCtrl,
-      builder: (context, _) {
-        final scale = _loupeMagnificationPercent();
-        final active = _loupeDragStart != null ||
-            _areaLoupe != null ||
-            (scale - 100).abs() > 1;
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final compact = constraints.maxWidth < 520;
-            Widget action({
-              required Key key,
-              required String tooltip,
-              required String label,
-              required IconData icon,
-              required VoidCallback? onTap,
-              bool selected = false,
-            }) {
-              final color = onTap == null
-                  ? Colors.white38
-                  : selected
-                      ? const Color(0xFFFFA23F)
-                      : _hudGreen;
-              return Expanded(
-                child: Tooltip(
-                  message: tooltip,
-                  child: InkWell(
-                    key: key,
-                    onTap: onTap,
-                    borderRadius: BorderRadius.circular(9),
-                    child: SizedBox(
-                      height: 38,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(icon, size: 19, color: color),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: color,
-                                fontSize: compact ? 10 : 11,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            }
-
-            return Container(
-              height: 46,
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                color: const Color(0xE6273439),
-                borderRadius: BorderRadius.circular(13),
-                border: Border.all(color: const Color(0xFF66858B)),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x55000000),
-                    blurRadius: 9,
-                    offset: Offset(0, 3),
-                  ),
-                ],
-              ),
-              child: Row(
-                children: [
-                  action(
-                    key: const ValueKey('result-loupe-control'),
-                    tooltip:
-                        active ? 'Сбросить увеличение' : 'Увеличить область',
-                    label: 'Лупа $scale%',
-                    icon: Icons.search_rounded,
-                    onTap: _toggleAreaLoupeControl,
-                    selected: active,
-                  ),
-                  const VerticalDivider(
-                    width: 1,
-                    indent: 7,
-                    endIndent: 7,
-                    color: Color(0xFF526B71),
-                  ),
-                  action(
-                    key: const ValueKey('comparison-next-sample'),
-                    tooltip: 'Следующий образец',
-                    label: compact ? 'Следующий' : 'Следующий образец',
-                    icon: Icons.arrow_forward_rounded,
-                    onTap: _canStartNextSample ? _startNextSample : null,
-                  ),
-                  const VerticalDivider(
-                    width: 1,
-                    indent: 7,
-                    endIndent: 7,
-                    color: Color(0xFF526B71),
-                  ),
-                  action(
-                    key: const ValueKey('comparison-finish'),
-                    tooltip: 'Завершить проверку',
-                    label: compact ? 'Завершить' : 'Завершить проверку',
-                    icon: Icons.flag_rounded,
-                    onTap: _finishInspection,
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
     );
   }
 
@@ -4402,6 +4374,12 @@ class _CompareScreenState extends State<CompareScreen> {
                 ),
               ),
             ),
+            if (_calStep == 0 && _result != null)
+              Positioned(
+                top: 0,
+                right: 60,
+                child: _currentSampleStatusHud(maxWidth: constraints.maxWidth),
+              ),
           ],
         ),
       ),
@@ -4893,7 +4871,7 @@ class _CompareScreenState extends State<CompareScreen> {
         children: [
           _sampleLedgerCell('Эталон', flex: 5, bold: true),
           _sampleLedgerCell('Образец', flex: 3, bold: true),
-          _sampleLedgerCell('Время', flex: 3, bold: true),
+          _sampleLedgerCell('Время проверки', flex: 5, bold: true),
           _sampleLedgerCell('Сходство', flex: 3, bold: true),
           _sampleLedgerCell('AI-анализ', flex: 5, bold: true),
           _sampleLedgerCell('Этап', flex: 3, bold: true),
@@ -4921,8 +4899,6 @@ class _CompareScreenState extends State<CompareScreen> {
     final showProtocol = expanded && !showAi;
     final report = (current ? _aiResult : null) ?? protocol?.aiReport;
     final hasAi = report != null || protocol?.aiAnalysisPerformed == true;
-    final canRunAi =
-        current && _result != null && _allows(ProductCapability.aiAnalysis);
     final aiBusy = current && _aiLoading;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4949,7 +4925,7 @@ class _CompareScreenState extends State<CompareScreen> {
                     children: [
                       _sampleLedgerCell(
                         protocol == null
-                            ? 'ЭТАЛОН'
+                            ? '—'
                             : _protocolReferenceLabel(protocol),
                         flex: 5,
                         color: current ? _hudGreen : null,
@@ -4975,8 +4951,9 @@ class _CompareScreenState extends State<CompareScreen> {
                         ),
                       ),
                       _sampleLedgerCell(
-                          _protocolTime(_sampleLedgerCreatedAt(entry)),
-                          flex: 3),
+                          _referenceDateTimeLabel(_sampleLedgerCreatedAt(entry),
+                              withTitle: false),
+                          flex: 5),
                       _sampleLedgerCell(
                           '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
                           flex: 3),
@@ -4984,7 +4961,6 @@ class _CompareScreenState extends State<CompareScreen> {
                         entry,
                         verdict: report?.verdict ?? protocol?.aiVerdict ?? '',
                         hasReport: hasAi,
-                        canRun: canRunAi,
                         busy: aiBusy,
                         expanded: showAi,
                         onTap: () {
@@ -4992,9 +4968,6 @@ class _CompareScreenState extends State<CompareScreen> {
                             _expandedSampleKey = showAi ? null : expansionKey;
                             _expandedSampleShowsAi = !showAi;
                           });
-                          if (!showAi && !hasAi && canRunAi && !aiBusy) {
-                            unawaited(_runAiAnalysis());
-                          }
                         },
                       ),
                       _sampleStageCell(entry),
@@ -5032,7 +5005,6 @@ class _CompareScreenState extends State<CompareScreen> {
           _sampleAiReport(
             report,
             hasReport: hasAi,
-            canRun: canRunAi,
             busy: aiBusy,
           ),
         if (showProtocol) ...[
@@ -5216,12 +5188,11 @@ class _CompareScreenState extends State<CompareScreen> {
     _SampleLedgerEntry entry, {
     required String verdict,
     required bool hasReport,
-    required bool canRun,
     required bool busy,
     required bool expanded,
     required VoidCallback onTap,
   }) {
-    if (!hasReport && !canRun) {
+    if (!hasReport && !busy) {
       return _sampleLedgerCell(
         entry.protocol == null ? '—' : 'не выполнялся',
         flex: 5,
@@ -5231,7 +5202,7 @@ class _CompareScreenState extends State<CompareScreen> {
         ? 'Анализ…'
         : hasReport
             ? (verdict.isEmpty ? 'Отчёт AI' : verdict)
-            : 'Запустить';
+            : 'не выполнялся';
     return Expanded(
       flex: 5,
       child: Semantics(
@@ -5239,10 +5210,10 @@ class _CompareScreenState extends State<CompareScreen> {
         child: Tooltip(
           message: hasReport
               ? 'AI-отчёт · образец №${entry.sampleNo}'
-              : 'Запустить AI-анализ',
+              : 'AI анализирует изображения',
           child: InkWell(
             key: ValueKey('sample-ai-${entry.key}'),
-            onTap: onTap,
+            onTap: hasReport && !busy ? onTap : null,
             child: Padding(
               padding: const EdgeInsets.only(right: 6),
               child: Row(
@@ -5277,7 +5248,6 @@ class _CompareScreenState extends State<CompareScreen> {
   Widget _sampleAiReport(
     AiAnalysis? report, {
     required bool hasReport,
-    required bool canRun,
     required bool busy,
   }) {
     return Container(
@@ -5300,12 +5270,6 @@ class _CompareScreenState extends State<CompareScreen> {
             Text(hasReport
                 ? 'Для этой проверки сохранилась только оценка AI.'
                 : 'Отчёт ещё не получен.'),
-          if (canRun && !busy)
-            TextButton(
-              onPressed: _runAiAnalysis,
-              child: Text(
-                  hasReport ? 'Повторить AI-анализ' : 'Запустить AI-анализ'),
-            ),
         ],
       ),
     );
@@ -5643,29 +5607,12 @@ class _CompareScreenState extends State<CompareScreen> {
     final cmpBase = displayMode == _ResultMapMode.geometry
         ? r.geometryCmpCanonical ?? r.cmpCanonical
         : r.cmpCanonical;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        _diffOverlay(
-          diff,
-          refBase,
-          cmpBase,
-          _resultCmpCtrl,
-          imageSize: _parseImageSize(r.refSize),
-        ),
-        Positioned(
-          left: 10,
-          right: 10,
-          bottom: 10,
-          child: Align(
-            alignment: Alignment.bottomCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640),
-              child: _comparisonResultToolbar(),
-            ),
-          ),
-        ),
-      ],
+    return _diffOverlay(
+      diff,
+      refBase,
+      cmpBase,
+      _resultCmpCtrl,
+      imageSize: _parseImageSize(r.refSize),
     );
   }
 
@@ -7114,7 +7061,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (ai == null) {
       return _inspectorSection('AI анализ', const [
         Text(
-          'AI-отчёт появится после запуска анализа в строке образца.',
+          'AI-отчёт появится после нажатия «AI-анализ» в строке режимов сравнения.',
           style: TextStyle(fontSize: 11, height: 1.4, color: Colors.black54),
         ),
       ]);

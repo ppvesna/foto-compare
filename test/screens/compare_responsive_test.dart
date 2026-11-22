@@ -52,8 +52,7 @@ void main() {
     final parameters = find.byKey(const ValueKey('active-parameter-0'));
     final statusOffset =
         tester.getTopLeft(status) - tester.getTopLeft(primaryAction);
-    final parametersOrigin = tester.getTopLeft(parameters);
-    expect(tester.getBottomLeft(scrollbar).dy, lessThan(parametersOrigin.dy));
+    expect(parameters, findsNothing);
 
     final scrollController = tester.widget<Scrollbar>(scrollbar).controller!;
     expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -64,7 +63,7 @@ void main() {
       tester.getTopLeft(status) - tester.getTopLeft(primaryAction),
       statusOffset,
     );
-    expect(tester.getTopLeft(parameters), parametersOrigin);
+    expect(parameters, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -87,7 +86,7 @@ void main() {
 
     expect(
       find.byKey(const ValueKey('active-parameter-0')),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
       find.byKey(const ValueKey('workspace-primary-action')),
@@ -239,7 +238,8 @@ void main() {
         refSize: '100×100',
         cmpSize: '100×100',
         labId: '-',
-        referenceId: 'reference-1',
+        referenceId:
+            DateTime(2026, 11, 2, 10, 5).microsecondsSinceEpoch.toString(),
         referenceLabel: 'Эталон 1',
         sampleLabel: 'Отпечаток 5',
         sampleNo: 5,
@@ -304,7 +304,11 @@ void main() {
     expect(find.text('Проверен'), findsNWidgets(2));
     expect(find.text('Статус'), findsOneWidget);
     expect(find.text('№4'), findsOneWidget);
-    expect(find.text('ЭТАЛОН'), findsNWidgets(2));
+    expect(find.text('—'), findsOneWidget);
+    expect(find.text('10:05 02.11.2026'), findsOneWidget);
+    expect(find.text('Время проверки'), findsOneWidget);
+    expect(find.text('10:20 02.11.2026'), findsOneWidget);
+    expect(find.text('10:15 02.11.2026'), findsOneWidget);
     expect(find.text('Заблокирован'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -676,7 +680,7 @@ void main() {
     expect(find.text('Выбрать сохранённый'), findsNothing);
     expect(
       find.byKey(const ValueKey('workspace-mode-comparison-menu')),
-      findsNothing,
+      findsOneWidget,
     );
     expect(tester.takeException(), isNull);
   });
