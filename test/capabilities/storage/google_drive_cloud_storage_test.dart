@@ -111,6 +111,75 @@ void main() {
     expect(connection.state, CloudConnectionState.error);
     expect(connection.errorMessage, contains('OAuth Client ID'));
   });
+
+  test(
+      'nested upload sets leaf parent and download still finds nested and legacy assets',
+      () async {
+    final folders = <Map<String, dynamic>>[];
+    var uploaded = false;
+    final client = MockClient((request) async {
+      if (request.url.path == '/drive/v3/files' && request.method == 'GET') {
+        final q = request.url.queryParameters['q']!;
+        if (q.contains("name = 'Trimatrix'")) {
+          return http.Response(
+              jsonEncode({
+                'files': [
+                  {'id': 'root'}
+                ]
+              }),
+              200);
+        }
+        if (q.contains('trimatrixFolderId')) {
+          return http.Response('{"files":[]}', 200);
+        }
+        expect(q, isNot(contains('in parents')));
+        return http.Response(
+            jsonEncode({
+              'files': uploaded
+                  ? [
+                      {'id': 'nested-image'}
+                    ]
+                  : []
+            }),
+            200);
+      }
+      if (request.url.path == '/drive/v3/files' && request.method == 'POST') {
+        folders.add(jsonDecode(request.body) as Map<String, dynamic>);
+        return http.Response(
+            jsonEncode({'id': 'folder-${folders.length}'}), 200);
+      }
+      if (request.url.path == '/upload/drive/v3/files') {
+        final metadata = jsonDecode(utf8
+            .decode(request.bodyBytes)
+            .split('\r\n\r\n')[1]
+            .split('\r\n--')[0]) as Map;
+        expect(metadata['parents'], ['folder-2']);
+        uploaded = true;
+        return http.Response('{"id":"nested-image"}', 200);
+      }
+      if (request.url.path == '/drive/v3/files/nested-image') {
+        return http.Response.bytes([1, 2, 3], 200);
+      }
+      return http.Response('Unexpected request', 500);
+    });
+    final storage = GoogleDriveCloudStorage(
+        clientId: 'test',
+        authorization: _FakeGoogleDriveAuthorization(),
+        httpClient: client);
+    await storage.upload(CloudAssetUpload(
+        id: 'owner/image',
+        name: 'image.jpg',
+        mimeType: 'image/jpeg',
+        bytes: Uint8List.fromList([1, 2, 3]),
+        folders: const [
+          CloudAssetFolder('refs', 'Эталоны'),
+          CloudAssetFolder('ref/owner/id', 'Эталон 1')
+        ]));
+    expect(folders[0]['parents'], ['root']);
+    expect(folders[1]['parents'], ['folder-1']);
+    expect(folders[1]['appProperties']['trimatrixFolderId'], 'ref/owner/id');
+    expect(await storage.download('owner/image'), [1, 2, 3]);
+  });
 }
 
 class _FakeGoogleDriveAuthorization implements GoogleDriveAuthorization {

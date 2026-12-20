@@ -2,11 +2,16 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "foto-compare (Chrome)",
+      "name": "Trimatrix (Chrome + Google Drive)",
       "request": "launch",
       "type": "dart",
       "deviceId": "chrome",
-      "args": ["--web-port=5757"]
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Trimatrix: prepare web launch",
+      "toolArgs": [
+        "--web-port=63921",
+        "--dart-define-from-file=docs/setup/google_cloud.local.json"
+      ]
     }
   ]
 }

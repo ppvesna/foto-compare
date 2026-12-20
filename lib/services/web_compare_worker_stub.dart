@@ -10,6 +10,7 @@ Future<Map<String, dynamic>> runWebCompareWorker({
   required String deltaEFormula,
   required bool includeGeometry,
   required bool includeCanonical,
+  bool trimatrixEnabled = false,
   ValueChanged<String>? onProgress,
 }) {
   throw UnsupportedError('Web Worker is available only in a browser');

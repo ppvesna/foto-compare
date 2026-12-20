@@ -61,6 +61,14 @@ class SupabaseEntitlementService implements EntitlementService {
     if (user == null) return EntitlementSnapshot.forPlan(PlanTier.free);
 
     try {
+      final remote = await client.rpc('current_personal_entitlement_v1');
+      final metadata = _metadataFromResponse(remote);
+      if (metadata != null) return _fromMetadata(metadata);
+    } catch (_) {
+      // Older deployments can still use their own assignment or protected metadata.
+    }
+
+    try {
       final assignment = await client
           .from('access_assignments')
           .select(
@@ -70,7 +78,7 @@ class SupabaseEntitlementService implements EntitlementService {
           .eq('user_id', user.id)
           .maybeSingle();
       if (assignment == null) {
-        return EntitlementSnapshot.forPlan(PlanTier.free);
+        return _personalMetadata(user);
       }
       final planId = assignment['plan_id'] as String? ?? 'free';
       final plan = assignment['access_plans'] as Map?;
@@ -93,9 +101,16 @@ class SupabaseEntitlementService implements EntitlementService {
         'limits': planLimits,
       });
     } catch (_) {
-      return EntitlementSnapshot.forPlan(PlanTier.free);
+      return _personalMetadata(user);
     }
   }
+
+  EntitlementSnapshot _personalMetadata(User user) => _fromMetadata({
+        ...user.appMetadata,
+        'personal_plan': user.appMetadata['plan'] ?? 'free',
+        'entitlement_scope': 'personal',
+        'organization_id': null,
+      });
 
   Map<String, dynamic>? _metadataFromResponse(Object? response) {
     Object? value = response;

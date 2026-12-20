@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_compare/features/chat/chat.dart';
+import 'package:photo_compare/capabilities/storage/domain/cloud_file_sharing.dart';
 import 'package:photo_compare/screens/chat_screen.dart';
 
 void main() {
@@ -691,6 +692,146 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('Pro users create an equal group by searching a nickname',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository =
+        MockChatRepository(currentUserId: 'pro-a', contacts: const [
+      ChatContact(
+          userId: 'pro-b',
+          displayName: 'Ира',
+          nickname: 'ira_pro',
+          roleLabel: 'Участник Pro',
+          canAddToTeam: true),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: ChatScreen(
+      currentUserId: 'pro-a',
+      email: 'a@example.com',
+      displayName: 'Маша',
+      nickname: 'masha_pro',
+      organizationName: '',
+      chatRepository: repository,
+      canManageTeams: true,
+      proGroups: true,
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('chat-section-teams')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('create-chat-team')));
+    await tester.pumpAndSettle();
+    expect(find.text('Новая группа Pro'), findsOneWidget);
+    await tester.enterText(
+        find.byKey(const ValueKey('chat-team-name')), 'Наш Pro');
+    await tester.enterText(
+        find.byKey(const ValueKey('pro-group-member-search')), 'ira');
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(CheckboxListTile).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('save-chat-team')));
+    await tester.pumpAndSettle();
+    final group = repository.threads.where((t) => t.title == 'Наш Pro').single;
+    expect(group.kind, ChatThreadKind.team);
+    expect(group.canManage, isTrue);
+    expect(repository.teamMembers[group.id]!.single.userId, 'pro-b');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Pro shares an author storage link without uploading the file',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = MockChatRepository(currentUserId: 'pro-a', threads: [
+      ChatThread(
+          id: 'pro-group',
+          title: 'Pro',
+          kind: ChatThreadKind.team,
+          updatedAt: DateTime.now(),
+          canManage: true),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: ChatScreen(
+      currentUserId: 'pro-a',
+      email: 'a@example.com',
+      displayName: 'Маша',
+      nickname: 'masha_pro',
+      organizationName: '',
+      chatRepository: repository,
+      canManageTeams: true,
+      proGroups: true,
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Прикрепить'));
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.byKey(const ValueKey('chat-author-file-link-action')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('author-file-url')),
+        'https://drive.google.com/file/d/author-file/view');
+    await tester.tap(find.byKey(const ValueKey('send-author-file-link')));
+    await tester.pumpAndSettle();
+    expect(repository.messages['pro-group']!.single.text,
+        'https://drive.google.com/file/d/author-file/view');
+    expect(find.byKey(const ValueKey('open-author-file-link')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final mode in ['cancel', 'send', 'deny']) {
+    testWidgets('Pro cloud file consent and failure: $mode', (tester) async {
+      final confirm = mode != 'cancel';
+      final sent = mode == 'send';
+      await tester.binding.setSurfaceSize(const Size(1100, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final files = _CloudFiles(fail: mode == 'deny');
+      final repository = MockChatRepository(currentUserId: 'pro-a', threads: [
+        ChatThread(
+            id: 'group',
+            title: 'Pro',
+            kind: ChatThreadKind.team,
+            updatedAt: DateTime.now(),
+            canManage: true),
+      ]);
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: ChatScreen(
+                  currentUserId: 'pro-a',
+                  email: 'a@example.invalid',
+                  displayName: 'Pro тест',
+                  nickname: 'pro_test_1',
+                  organizationName: '',
+                  proGroups: true,
+                  canManageTeams: true,
+                  chatRepository: repository,
+                  cloudFileSharing: files))));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Прикрепить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('chat-cloud-file-action')));
+      await tester.pumpAndSettle();
+      expect(find.text('Облачный файл.pdf'), findsOneWidget);
+      expect(files.grants, 0);
+      expect(repository.messages['group'] ?? [], isEmpty);
+      await tester.tap(confirm
+          ? find.byKey(const ValueKey('confirm-cloud-file-share'))
+          : find.text('Отмена'));
+      await tester.pumpAndSettle();
+      expect(files.grants, confirm ? 1 : 0);
+      expect(repository.messages['group'] ?? [], hasLength(sent ? 1 : 0));
+      if (sent) {
+        expect(repository.messages['group']!.single.text,
+            'https://drive.google.com/file/d/test-file/view');
+      }
+      if (mode == 'deny') {
+        expect(find.text('Не удалось отправить файл'), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('team management is absent from the conversation screen',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1024, 700));
@@ -732,6 +873,44 @@ void main() {
             .where((thread) => thread.kind == ChatThreadKind.team),
         isEmpty);
   });
+
+  for (final width in [600.0, 1100.0]) {
+    testWidgets('Pro group actions fit the card at width $width',
+        (tester) async {
+      await tester.binding.setSurfaceSize(Size(width, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repository = MockChatRepository(currentUserId: 'pro-a', threads: [
+        ChatThread(
+            id: 'pro-layout',
+            title: 'Группа проверки Pro',
+            kind: ChatThreadKind.team,
+            updatedAt: DateTime.utc(2026, 12, 13, 12),
+            canManage: true),
+      ]);
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: ChatScreen(
+        currentUserId: 'pro-a',
+        email: 'pro@example.invalid',
+        displayName: 'Pro тест',
+        nickname: 'pro_test_1',
+        organizationName: '',
+        chatRepository: repository,
+        canManageTeams: true,
+        proGroups: true,
+      ))));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('chat-section-teams')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byKey(const ValueKey('chat-team-menu-pro-layout')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Изменить'));
+      await tester.pumpAndSettle();
+      expect(find.text('Изменить группу Pro'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('compact team navigation gives thread cards enough height',
       (tester) async {
@@ -819,4 +998,27 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+}
+
+class _CloudFiles implements CloudFileSharing {
+  int grants = 0;
+  final bool fail;
+  _CloudFiles({this.fail = false});
+  @override
+  Future<CloudFileShare?> pick(String threadId) async => CloudFileShare(
+          threadId: threadId,
+          fileId: 'test-file',
+          fileName: 'Облачный файл.pdf',
+          url: Uri.parse('https://drive.google.com/file/d/test-file/view'),
+          recipients: const [
+            CloudFileRecipient(email: 'peer@example.invalid', label: 'Коллега')
+          ]);
+  @override
+  Future<Uri> grantReadAccess(CloudFileShare share) async {
+    grants++;
+    if (fail) {
+      throw StateError('Доступ не предоставлен');
+    }
+    return share.url;
+  }
 }

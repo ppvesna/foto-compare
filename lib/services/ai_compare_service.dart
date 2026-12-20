@@ -4,6 +4,7 @@ import 'package:image/image.dart' as img;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../features/protocols/domain/ai_analysis.dart';
+import '../features/organization/infrastructure/supabase_enterprise_connection_service.dart';
 
 class AiCompareService {
   static const _maxSide = 1024; // макс. сторона перед отправкой в AI
@@ -21,10 +22,27 @@ class AiCompareService {
     return Uint8List.fromList(img.encodeJpg(resized, quality: 88));
   }
 
-  static Future<AiAnalysis> analyze(Uint8List ref, Uint8List cmp) async {
+  static Future<AiAnalysis> analyze(Uint8List ref, Uint8List cmp,
+      {String? organizationId, String? jobId, bool enterprise = false}) async {
     final refData = _prepare(ref);
     final cmpData = _prepare(cmp);
 
+    if (enterprise && organizationId != null) {
+      final service =
+          SupabaseEnterpriseConnectionService(Supabase.instance.client);
+      final connections = await service.load(organizationId);
+      if (connections.any((c) => c.kind == 'agent' && c.enabled)) {
+        final data = await service
+            .request(organizationId, 'agent', 'compare', jobId: jobId, body: {
+          'refImage': base64Encode(refData),
+          'cmpImage': base64Encode(cmpData),
+          'refMediaType': 'image/jpeg',
+          'cmpMediaType': 'image/jpeg'
+        });
+        return AiAnalysis.fromJson(
+            Map<String, dynamic>.from(data['analysis'] as Map));
+      }
+    }
     final response = await Supabase.instance.client.functions.invoke(
       'analyze-print',
       body: {

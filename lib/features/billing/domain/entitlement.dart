@@ -184,7 +184,7 @@ extension PlanTierLabel on PlanTier {
   String get label {
     switch (this) {
       case PlanTier.free:
-        return 'Бесплатный';
+        return 'Старт';
       case PlanTier.pro:
         return 'Pro';
       case PlanTier.enterprise:

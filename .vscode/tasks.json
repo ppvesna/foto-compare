@@ -1,0 +1,24 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Trimatrix: prepare web launch",
+      "type": "process",
+      "command": "python3",
+      "args": ["${workspaceFolder}/scripts/prepare_web_launch.py"],
+      "options": {"cwd": "${workspaceFolder}"},
+      "problemMatcher": []
+    },
+    {
+      "label": "Trimatrix: build web with Google Drive",
+      "type": "process",
+      "command": "flutter",
+      "args": [
+        "build", "web", "--release", "--no-web-resources-cdn",
+        "--dart-define-from-file=docs/setup/google_cloud.local.json"
+      ],
+      "options": {"cwd": "${workspaceFolder}"},
+      "problemMatcher": []
+    }
+  ]
+}

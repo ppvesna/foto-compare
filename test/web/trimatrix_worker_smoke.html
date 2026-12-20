@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><title>Trimatrix worker tests</title>
+<body>Running…
+<script src="/trimatrix_algorithm.js"></script>
+<script src="/trimatrix_algorithm_test.js"></script>
+<script>
+(async () => {
+  const results = [...globalThis.TrimatrixTests];
+  function assert(value, message) { if (!value) throw new Error(message); }
+  async function photo(color) {
+    const canvas = document.createElement('canvas'); canvas.width = canvas.height = 81;
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 81, 81);
+    return new Uint8Array(await (await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))).arrayBuffer());
+  }
+  async function compare(ref, sample, trimatrixEnabled, includeGeometry = false) {
+    const worker = new Worker('/compare_worker.js?v=smoke');
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onerror = event => reject(new Error(event.message));
+        worker.onmessage = event => {
+          if (event.data.type === 'error') reject(new Error(event.data.message));
+          if (event.data.type === 'compareResult') resolve(event.data);
+        };
+        worker.postMessage({type: 'compare', reference: ref, sample,
+          trimatrixEnabled, pixelStep: 1, edgeTolerance: 4, deltaEFormula: 'cie76',
+          includeGeometry, includeCanonical: true});
+      });
+    } finally { worker.terminate(); }
+  }
+  try {
+    const ref = await photo('rgb(128,128,128)');
+    let r = await compare(ref, ref, true, true);
+    assert(r.trimatrixEnabled && r.labScore === 100, 'Trimatrix identical score');
+    assert(r.refWidth === 1404 && r.refHeight === 1404, 'canonical physical scale');
+    [1,9,81,729].forEach((size, level) => assert(new Float64Array(r[`level${level}`]).length === size, 'level transport'));
+    assert(r.geometryScore === 100, 'geometry path');
+    assert(r.diffPng.byteLength && r.refCanonical.byteLength && r.cmpCanonical.byteLength, 'PNG transport');
+    results.push('real worker: canonical dimensions, levels, PNGs, geometry');
+    r = await compare(ref, await photo('rgb(170,80,80)'), true);
+    assert(r.labScore < 100 && r.meanDeltaE > 0 && r.shiftDA !== 0, 'Trimatrix color change');
+    results.push('real worker: color change affects preserved score');
+    r = await compare(await photo('white'), await photo('black'), true);
+    assert(r.labScore === 100 && r.maxDeltaE > 0, 'legacy empty-zone behavior changed');
+    results.push('real worker: legacy empty-mask behavior retained');
+    r = await compare(ref, ref, false);
+    assert(!r.trimatrixEnabled && r.labScore == null && r.level3 == null, 'pixel mode still uses zones');
+    assert(r.refWidth === 81 && r.meanDeltaE === 0, 'pixel mode changed');
+    results.push('real worker: switching off restores pixel comparison');
+    document.body.textContent = 'PASS ' + results.length;
+    await fetch('/report?' + new URLSearchParams({result: JSON.stringify({passed: true, tests: results})}));
+  } catch (error) {
+    document.body.textContent = 'FAIL ' + error.stack;
+    await fetch('/report?' + new URLSearchParams({result: JSON.stringify({passed: false, error: String(error.stack)})}));
+  }
+})();
+</script>

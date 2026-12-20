@@ -26,6 +26,7 @@ class CheckProtocol {
   final String captureFilter;
   final String cameraProfileId;
   final String cameraProfileName;
+  final String comparisonAlgorithm;
   final double apertureMm;
   final bool aiAnalysisPerformed;
   final String aiVerdict;
@@ -36,6 +37,13 @@ class CheckProtocol {
   final String? inspectionDecisionNote;
   final DateTime? inspectionDecisionAt;
   final List<CheckProtocolStage> stages;
+  final int attemptNumber;
+  final String sampleKey;
+  final bool archived;
+  final Map<String, dynamic> comparisonParameters;
+  final String executorName;
+  final bool localSummary;
+  final String cloudLocation;
 
   const CheckProtocol({
     required this.id,
@@ -63,6 +71,7 @@ class CheckProtocol {
     this.captureFilter = 'Без фильтра',
     this.cameraProfileId = '',
     this.cameraProfileName = '',
+    this.comparisonAlgorithm = '',
     this.apertureMm = 2,
     this.aiAnalysisPerformed = false,
     this.aiVerdict = '',
@@ -71,10 +80,25 @@ class CheckProtocol {
     this.inspectionDecisionNote = '',
     this.inspectionDecisionAt,
     required this.stages,
+    this.attemptNumber = 1,
+    this.sampleKey = '',
+    this.archived = false,
+    this.comparisonParameters = const {},
+    this.executorName = '',
+    this.localSummary = false,
+    this.cloudLocation = '',
   });
 
   factory CheckProtocol.fromJson(Map<String, dynamic> json) => CheckProtocol(
         id: json['id'] as String,
+        attemptNumber: (json['attemptNumber'] as num?)?.toInt() ?? 1,
+        sampleKey: json['sampleKey'] as String? ?? '',
+        archived: json['archived'] == true,
+        comparisonParameters: Map<String, dynamic>.from(
+            json['comparisonParameters'] as Map? ?? const {}),
+        executorName: json['executorName'] as String? ?? '',
+        localSummary: json['localSummary'] == true,
+        cloudLocation: json['cloudLocation'] as String? ?? '',
         createdAt: DateTime.parse(json['createdAt'] as String),
         ownerUserId: json['ownerUserId'] as String? ?? '',
         organizationId: json['organizationId'] as String? ?? '',
@@ -103,6 +127,7 @@ class CheckProtocol {
             'Без фильтра',
         cameraProfileId: json['cameraProfileId'] as String? ?? '',
         cameraProfileName: json['cameraProfileName'] as String? ?? '',
+        comparisonAlgorithm: json['comparisonAlgorithm'] as String? ?? '',
         apertureMm: (json['apertureMm'] as num?)?.toDouble() ?? 2,
         aiAnalysisPerformed: json['aiAnalysisPerformed'] as bool? ?? false,
         aiVerdict: json['aiVerdict'] as String? ?? '',
@@ -121,8 +146,32 @@ class CheckProtocol {
             .toList(),
       );
 
+  static int nextAttemptNumber(
+      CheckProtocol source, Iterable<CheckProtocol> history) {
+    var latest = source.attemptNumber;
+    for (final p in history) {
+      final sameSample = source.sampleKey.isNotEmpty && p.sampleKey.isNotEmpty
+          ? p.sampleKey == source.sampleKey
+          : p.jobId == source.jobId && p.sampleNo == source.sampleNo;
+      if (p.ownerUserId == source.ownerUserId &&
+          p.organizationId == source.organizationId &&
+          sameSample &&
+          p.attemptNumber > latest) {
+        latest = p.attemptNumber;
+      }
+    }
+    return latest + 1;
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
+        'attemptNumber': attemptNumber,
+        'sampleKey': sampleKey,
+        'archived': archived,
+        'comparisonParameters': comparisonParameters,
+        'executorName': executorName,
+        'localSummary': localSummary,
+        'cloudLocation': cloudLocation,
         'createdAt': createdAt.toIso8601String(),
         'ownerUserId': ownerUserId,
         'organizationId': organizationId,
@@ -147,6 +196,7 @@ class CheckProtocol {
         'captureFilter': captureFilter,
         'cameraProfileId': cameraProfileId,
         'cameraProfileName': cameraProfileName,
+        'comparisonAlgorithm': comparisonAlgorithm,
         'apertureMm': apertureMm,
         'aiAnalysisPerformed': aiAnalysisPerformed,
         'aiVerdict': aiVerdict,

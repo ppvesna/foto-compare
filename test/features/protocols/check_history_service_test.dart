@@ -91,6 +91,45 @@ void main() {
     );
   });
 
+  test('updating an older decision preserves history order and other scopes',
+      () async {
+    final old = _protocol(id: 'old', ownerUserId: 'user-1');
+    await CheckHistoryService.saveLast(old);
+    await CheckHistoryService.saveLast(
+        _protocol(id: 'new', ownerUserId: 'user-1'));
+    await CheckHistoryService.saveLast(
+        _protocol(id: 'old', ownerUserId: 'user-2'));
+    final order = CheckHistoryService.checks.value
+        .map((p) => '${p.ownerUserId}/${p.id}')
+        .toList();
+    await CheckHistoryService.updateProtocol(CheckProtocol.fromJson({
+      ...old.toJson(),
+      'inspectionDecision': 'approved',
+    }));
+    expect(
+        CheckHistoryService.checks.value.map((p) => '${p.ownerUserId}/${p.id}'),
+        order);
+    expect(CheckHistoryService.lastCheck.value!.ownerUserId, 'user-2');
+    expect(
+        CheckHistoryService.forScope(ownerUserId: 'user-2')
+            .single
+            .inspectionDecision,
+        'pending');
+    await expectLater(
+        CheckHistoryService.updateProtocol(
+            _protocol(id: 'old', ownerUserId: 'stranger')),
+        throwsStateError);
+    CheckHistoryService.checks.value = const [];
+    CheckHistoryService.lastCheck.value = null;
+    await CheckHistoryService.load();
+    expect(
+        CheckHistoryService.forScope(ownerUserId: 'user-1')
+            .last
+            .inspectionDecision,
+        'approved');
+    expect(CheckHistoryService.lastCheck.value!.ownerUserId, 'user-2');
+  });
+
   test('cloud preview keeps detail within the 1280 pixel boundary', () async {
     final source = img.Image(width: 2000, height: 1000)
       ..setPixelRgb(100, 100, 255, 0, 0);

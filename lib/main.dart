@@ -4,6 +4,12 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'capabilities/storage/storage.dart';
+import 'capabilities/storage/domain/cloud_file_sharing.dart';
+import 'capabilities/storage/infrastructure/supabase_cloud_sharing_profile.dart';
+import 'capabilities/storage/infrastructure/google_drive_file_sharing.dart';
+import 'capabilities/storage/infrastructure/google_drive_picker_stub.dart'
+    if (dart.library.js_interop) 'capabilities/storage/infrastructure/google_drive_picker_web.dart'
+    as drive_picker;
 import 'config/app_config.dart';
 import 'config/app_theme.dart';
 import 'screens/start_screen.dart';
@@ -17,6 +23,8 @@ import 'features/auth/auth.dart';
 import 'features/billing/billing.dart';
 import 'features/chat/chat.dart';
 import 'features/organization/organization.dart';
+import 'features/organization/infrastructure/supabase_enterprise_connection_service.dart';
+import 'capabilities/storage/infrastructure/enterprise_cloud_storage.dart';
 import 'features/print_proofing/print_proofing.dart';
 import 'features/protocols/protocols.dart';
 import 'features/production/production.dart';
@@ -412,6 +420,7 @@ class _MainShellState extends State<MainShell> {
   ProductionWorkSummary? _comparisonWork;
   ProductionWorkUnit? _comparisonUnit;
   bool _showComparison = false;
+  CheckProtocol? _personalRetry;
   ProductionWorkView? _workRegisterView;
   bool _openCreateWorkOnMount = false;
   int _workRegisterRevision = 0;
@@ -470,12 +479,24 @@ class _MainShellState extends State<MainShell> {
             ? entitlements
             : personalEntitlements;
     final currentUser = client.auth.currentUser;
-    final supabaseCloudStorage = currentUser == null
+    CloudStorage? supabaseCloudStorage = currentUser == null
         ? null
         : SupabaseCloudStorage(
             client,
             ownerUserId: currentUser.id,
           );
+    if (supabaseCloudStorage != null &&
+        effectiveAccess.organizationId != null &&
+        effectiveEntitlements.plan == PlanTier.enterprise) {
+      final service = SupabaseEnterpriseConnectionService(client);
+      final connections = await service.load(effectiveAccess.organizationId!);
+      supabaseCloudStorage = EnterpriseCloudStorage(
+          legacy: supabaseCloudStorage,
+          service: service,
+          organizationId: effectiveAccess.organizationId!,
+          ownStorageEnabled:
+              connections.any((c) => c.kind == 'storage' && c.enabled));
+    }
     final googleDriveCloudStorage = currentUser == null
         ? null
         : GoogleDriveCloudStorage(
@@ -500,7 +521,8 @@ class _MainShellState extends State<MainShell> {
               )
             : storageSettings.primaryLocation ==
                         AssetStorageLocation.googleDrive &&
-                    googleDriveCloudStorage != null
+                    googleDriveCloudStorage != null &&
+                    effectiveEntitlements.allows(ProductCapability.cloudAssets)
                 ? GoogleDriveProtocolCloudRepository(
                     storage: googleDriveCloudStorage,
                     ownerUserId: currentUser.id,
@@ -527,6 +549,8 @@ class _MainShellState extends State<MainShell> {
               client,
               currentUserId: currentUser.id,
               storage: supabaseCloudStorage!,
+              proGroups: effectiveAccess.organizationId == null &&
+                  effectiveEntitlements.plan == PlanTier.pro,
             );
       _checkUsageService =
           currentUser == null ? null : SupabaseCheckUsageService(client);
@@ -548,12 +572,31 @@ class _MainShellState extends State<MainShell> {
         ? organizationEntitlements!
         : _personalEntitlements;
     final user = Supabase.instance.client.auth.currentUser;
-    final supabaseStorage = _supabaseCloudStorage;
+    var supabaseStorage = _supabaseCloudStorage;
+    if (workspace == _WorkspaceKind.organization &&
+        entitlements.plan == PlanTier.enterprise &&
+        supabaseStorage != null &&
+        supabaseStorage is! EnterpriseCloudStorage) {
+      supabaseStorage = EnterpriseCloudStorage(
+          legacy: supabaseStorage,
+          service:
+              SupabaseEnterpriseConnectionService(Supabase.instance.client),
+          organizationId: access.organizationId!,
+          ownStorageEnabled: false);
+      _supabaseCloudStorage = supabaseStorage;
+    }
     final googleDriveStorage = _googleDriveCloudStorage;
     setState(() {
       _selectedWorkspace = workspace;
       _organizationAccess = access;
       _entitlements = entitlements;
+      if (user != null && supabaseStorage != null) {
+        _chatRepository = SupabaseChatRepository(Supabase.instance.client,
+            currentUserId: user.id,
+            storage: supabaseStorage,
+            proGroups: access.organizationId == null &&
+                entitlements.plan == PlanTier.pro);
+      }
       _showComparison = false;
       _comparisonWork = null;
       _comparisonUnit = null;
@@ -600,13 +643,45 @@ class _MainShellState extends State<MainShell> {
     final settings = await StorageSettingsService.load(scope: scope);
     if (!mounted) return;
     final isOrganization = access.organizationId != null;
-    final storage =
+    CloudStorage? storage =
         isOrganization ? _supabaseCloudStorage : _googleDriveCloudStorage;
+    if (isOrganization &&
+        storage != null &&
+        _entitlements.plan == PlanTier.enterprise) {
+      final service =
+          SupabaseEnterpriseConnectionService(Supabase.instance.client);
+      final connections = await service.load(access.organizationId!);
+      if (!mounted ||
+          access.organizationId != _organizationAccess.organizationId) {
+        return;
+      }
+      final legacy =
+          storage is EnterpriseCloudStorage ? storage.legacy : storage;
+      storage = EnterpriseCloudStorage(
+          legacy: legacy,
+          service: service,
+          organizationId: access.organizationId!,
+          ownStorageEnabled:
+              connections.any((c) => c.kind == 'storage' && c.enabled));
+      _supabaseCloudStorage = storage;
+      _chatRepository = SupabaseChatRepository(Supabase.instance.client,
+          currentUserId: user.id, storage: storage);
+    }
+    if (!mounted ||
+        access.organizationId != _organizationAccess.organizationId) {
+      return;
+    }
+    if (_supabaseCloudStorage != null) {
+      _chatRepository = SupabaseChatRepository(Supabase.instance.client,
+          currentUserId: user.id,
+          storage: _supabaseCloudStorage!,
+          proGroups: !isOrganization && _entitlements.plan == PlanTier.pro);
+    }
     ProtocolCloudRepository? repository;
-    if (isOrganization && _supabaseCloudStorage != null) {
+    if (isOrganization && storage != null) {
       repository = SupabaseProtocolCloudRepository(
         Supabase.instance.client,
-        storage: _supabaseCloudStorage!,
+        storage: storage,
         ownerUserId: user.id,
         organizationId: access.organizationId,
       );
@@ -799,12 +874,34 @@ class _MainShellState extends State<MainShell> {
 
   void _startPersonalComparison() {
     setState(() {
+      _personalRetry = null;
       _comparisonWork = null;
       _comparisonUnit = null;
       _showComparison = true;
       _workRegisterView = null;
       _sidePanel = null;
     });
+  }
+
+  Future<void> _openPersonalChecks() async {
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user == null) return;
+    await showDialog<void>(
+        context: context,
+        builder: (_) => PersonalProtocolLibrary(
+              repository: _protocolCloudRepository,
+              ownerUserId: user.id,
+              onRetry: (protocol) {
+                setState(() {
+                  _personalRetry = protocol;
+                  _comparisonWork = null;
+                  _comparisonUnit = null;
+                  _showComparison = true;
+                  _workRegisterView = null;
+                  _sidePanel = null;
+                });
+              },
+            ));
   }
 
   void _openWorkRegister(
@@ -1026,13 +1123,19 @@ class _MainShellState extends State<MainShell> {
     final central = _showComparison
         ? CompareScreen(
             key: ValueKey(
-              'comparison-${_comparisonWork?.jobId ?? 'personal'}',
+              'comparison-${_comparisonWork?.jobId ?? 'personal'}-${_personalRetry?.id ?? 'new'}',
             ),
             entitlements: _entitlements,
             organizationAccess: _organizationAccess,
             storageSettingsScope:
                 _storageScopeFor(_organizationAccess, user?.id),
             historyOwnerId: user?.id ?? 'guest',
+            executorName: nickname.isNotEmpty ? nickname : displayName,
+            personalRetry: organizationId == null ? _personalRetry : null,
+            onOpenPersonalChecks:
+                organizationId == null && _entitlements.plan != PlanTier.free
+                    ? _openPersonalChecks
+                    : null,
             initialJob: _comparisonWork == null
                 ? null
                 : ProductionJobContext(
@@ -1071,6 +1174,9 @@ class _MainShellState extends State<MainShell> {
             : organizationId == null
                 ? _PersonalWorkspace(
                     onStartComparison: _startPersonalComparison,
+                    onOpenChecks: _entitlements.plan != PlanTier.free
+                        ? _openPersonalChecks
+                        : null,
                   )
                 : _OrganizationWorkspace(
                     canCreateWork: canCreateOrganizationWork,
@@ -1100,7 +1206,9 @@ class _MainShellState extends State<MainShell> {
         organizationName: organizationName,
         initialJobId: _requestedChatJobId,
         initialThreadKind: _requestedChatKind,
-        canManageTeams: false,
+        canManageTeams:
+            organizationId == null && _entitlements.plan == PlanTier.pro,
+        proGroups: organizationId == null && _entitlements.plan == PlanTier.pro,
         canManageCustomerChatAccess:
             _organizationAccess.role == OrganizationRole.admin,
         showOrganizationService: organizationId != null &&
@@ -1114,6 +1222,49 @@ class _MainShellState extends State<MainShell> {
                 ),
         protocolCloudRepository: _protocolCloudRepository,
         chatRepository: _chatRepository,
+        cloudFileSharing: organizationId == null &&
+                user != null &&
+                _googleDriveCloudStorage != null
+            ? GoogleDriveFileSharing(
+                storage: _googleDriveCloudStorage!,
+                scope: StorageSettingsScope.personal(user.id),
+                pickerConfigured: drive_picker.supportsGoogleDrivePicker &&
+                    AppConfig.googlePickerApiKey.isNotEmpty &&
+                    AppConfig.googleCloudProjectNumber.isNotEmpty,
+                picker: (token) => drive_picker.pickGoogleDriveFile(
+                    token: token,
+                    apiKey: AppConfig.googlePickerApiKey,
+                    appId: AppConfig.googleCloudProjectNumber),
+                recipients: (threadId) async {
+                  try {
+                    final rows = await Supabase.instance.client.rpc(
+                        'pro_file_recipients_v1',
+                        params: {'target_group': threadId});
+                    return (rows as List)
+                        .map((row) => CloudFileRecipient(
+                            email: row['email'] as String,
+                            label: row['display_name'] as String))
+                        .toList();
+                  } on PostgrestException catch (error) {
+                    if (error.message ==
+                        'Recipients have not enabled cloud file sharing') {
+                      throw StateError(
+                          'Получателям нужно включить «Получать файлы в группах» в настройках хранения.');
+                    }
+                    throw StateError(
+                        'Не удалось подтвердить участников чата. Обновите чат и повторите выбор файла.');
+                  } catch (_) {
+                    throw StateError(
+                        'Не удалось подтвердить участников чата. Проверьте соединение и повторите.');
+                  }
+                })
+            : null,
+        onOpenStorage: () {
+          setState(() {
+            _settingsInitialSection = 11;
+            _sidePanel = _WorkspaceSidePanelKind.settings;
+          });
+        },
       );
     } else if (_sidePanel == _WorkspaceSidePanelKind.settings) {
       sidePanel = SettingsScreen(
@@ -1124,6 +1275,14 @@ class _MainShellState extends State<MainShell> {
         historyOwnerId: user?.id ?? 'guest',
         initialSection: _settingsInitialSection,
         cloudStorage: _settingsCloudStorage,
+        cloudSharingProfile: organizationId == null &&
+                user != null &&
+                _entitlements.plan == PlanTier.pro
+            ? SupabaseCloudSharingProfile(Supabase.instance.client,
+                ownerUserId: user.id)
+            : null,
+        enterpriseConnectionService:
+            SupabaseEnterpriseConnectionService(Supabase.instance.client),
         printConditionService: SupabasePrintConditionService(
           Supabase.instance.client,
         ),
@@ -1578,8 +1737,10 @@ class _OrganizationWorkspace extends StatelessWidget {
 
 class _PersonalWorkspace extends StatelessWidget {
   final VoidCallback onStartComparison;
+  final VoidCallback? onOpenChecks;
 
-  const _PersonalWorkspace({required this.onStartComparison});
+  const _PersonalWorkspace(
+      {required this.onStartComparison, this.onOpenChecks});
 
   @override
   Widget build(BuildContext context) {
@@ -1593,6 +1754,11 @@ class _PersonalWorkspace extends StatelessWidget {
           icon: const Icon(Icons.compare_rounded),
           label: const Text('Начать сравнение'),
         ),
+        if (onOpenChecks != null)
+          OutlinedButton.icon(
+              onPressed: onOpenChecks,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Проверки и архив')),
       ],
     );
   }

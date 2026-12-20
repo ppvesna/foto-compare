@@ -2,13 +2,17 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../capabilities/storage/storage.dart';
+import '../capabilities/storage/domain/cloud_file_sharing.dart';
 import '../config/app_theme.dart';
+import '../config/app_config.dart';
 import '../features/auth/auth.dart';
 import '../features/billing/billing.dart';
 import '../features/capture/capture.dart';
 import '../features/chat/chat.dart';
 import '../features/color_analysis/color_analysis.dart';
 import '../features/organization/organization.dart';
+import '../features/organization/domain/enterprise_connection.dart';
+import '../features/organization/presentation/enterprise_connections_panel.dart';
 import '../features/production/production.dart';
 import '../features/print_proofing/print_proofing.dart';
 import '../services/calibration_settings_service.dart';
@@ -54,6 +58,8 @@ class SettingsScreen extends StatefulWidget {
   final CustomerDirectoryService? customerDirectoryService;
   final AccountProfileService? accountProfileService;
   final CloudStorage? cloudStorage;
+  final CloudSharingProfile? cloudSharingProfile;
+  final EnterpriseConnectionService? enterpriseConnectionService;
   final StorageSettingsScope? storageSettingsScope;
   final PaymentService? paymentService;
   final CheckUsageService? checkUsageService;
@@ -75,6 +81,8 @@ class SettingsScreen extends StatefulWidget {
     this.customerDirectoryService,
     this.accountProfileService,
     this.cloudStorage,
+    this.cloudSharingProfile,
+    this.enterpriseConnectionService,
     this.storageSettingsScope,
     this.paymentService,
     this.checkUsageService,
@@ -93,16 +101,12 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   int _section = 1;
+  String? _cloudShareEmail;
   final _cameraScreenKey = GlobalKey<CameraCalibrationScreenState>();
-  double _quality = 96;
-  bool _aiEnabled = false;
   bool _history = true;
   bool _notify = true;
   bool _barcodeEnabled = true;
   bool _barcodeValueMatch = true;
-  bool _ocrEnabled = true;
-  bool _geometryEnabled = true;
-  bool _fineDefectsEnabled = true;
   String _cameraMode = 'Встроенная камера ноутбука';
   String _captureResolution = '3840 x 2160';
   String _colorProfile = 'ISO Coated v2 / FOGRA39';
@@ -440,6 +444,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadCloudConnection() async {
+    if (widget.cloudSharingProfile != null) {
+      try {
+        final email = await widget.cloudSharingProfile!.loadEmail();
+        if (mounted) setState(() => _cloudShareEmail = email);
+      } catch (_) {
+        /* Archive connection remains independent of group sharing. */
+      }
+    }
     final storage = widget.cloudStorage;
     if (storage == null) {
       if (mounted) {
@@ -470,16 +482,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     });
     if (connection.state == CloudConnectionState.connected) {
+      await StorageSettingsService.save(_storageSettings, scope: _storageScope);
+      await widget.onStorageChanged?.call();
+      if (!mounted) return;
+      if (storage.location == AssetStorageLocation.googleDrive &&
+          widget.cloudSharingProfile != null &&
+          (connection.accountLabel?.contains('@') ?? false)) {
+        await _configureCloudSharing();
+        return;
+      }
       final providerName = storage.location == AssetStorageLocation.googleDrive
           ? 'Google Drive'
-          : 'Supabase Storage';
+          : storage.location == AssetStorageLocation.organizationDrive
+              ? 'Сервер предприятия'
+              : 'Supabase Storage';
       xpDlg(
         context,
         'Облако доступно',
         '$providerName подключён для '
             '${connection.accountLabel ?? 'текущего пользователя'}. '
-            'После сохранения настроек новые проверки будут '
-            'сохраняться в нём.',
+            'Подключение сохранено. Новые проверки будут сохраняться в нём. '
+            'В чате можно выбирать файлы из этого облака.',
       );
     } else {
       xpDlg(
@@ -490,17 +513,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<void> _configureCloudSharing() async {
+    final profile = widget.cloudSharingProfile;
+    final email = _cloudConnection.accountLabel;
+    if (profile == null || email == null || !email.contains('@')) return;
+    final allow = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+              title: const Text('Google Drive подключён'),
+              content: Text(
+                  '$email\n\nРазрешить получать файлы в группах через этот Google-аккаунт? Его адрес будет виден участникам ваших групп для предоставления доступа. Для получения файлов будет использоваться этот адрес.'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    child: const Text('Только хранение')),
+                FilledButton(
+                    key: const ValueKey('enable-cloud-group-files'),
+                    onPressed: () => Navigator.pop(dialogContext, true),
+                    child: const Text('Получать файлы в группах'))
+              ],
+            ));
+    if (!mounted || allow == null) return;
+    try {
+      await profile.publishEmail(allow ? email : null);
+      if (mounted) setState(() => _cloudShareEmail = allow ? email : null);
+    } catch (_) {
+      if (mounted) {
+        await xpDlg(context, 'Не удалось сохранить доступ',
+            'Хранилище подключено. Настройку получения файлов повторите позже.');
+      }
+    }
+  }
+
+  Future<void> _disableCloudSharing() async {
+    try {
+      await widget.cloudSharingProfile?.publishEmail(null);
+      if (mounted) setState(() => _cloudShareEmail = null);
+    } catch (_) {
+      if (mounted) {
+        await xpDlg(context, 'Не удалось выключить получение файлов',
+            'Проверьте соединение и повторите.');
+      }
+    }
+  }
+
   Future<void> _disconnectCloudConnection() async {
     final storage = widget.cloudStorage;
     if (storage == null || _cloudConnectionChecking) return;
     setState(() => _cloudConnectionChecking = true);
-    await storage.disconnect();
-    if (!mounted) return;
-    setState(() {
-      _cloudConnectionChecking = false;
-      _cloudConnection = CloudConnection.disconnected;
-      _storageSettings = StorageSettings.defaultsFor(_storageScope);
-    });
+    try {
+      await widget.cloudSharingProfile?.publishEmail(null);
+      await storage.disconnect();
+      if (!mounted) return;
+      setState(() {
+        _cloudConnection = CloudConnection.disconnected;
+        _cloudShareEmail = null;
+        _storageSettings = StorageSettings.defaultsFor(_storageScope);
+      });
+      await StorageSettingsService.save(_storageSettings, scope: _storageScope);
+      await widget.onStorageChanged?.call();
+    } catch (_) {
+      if (mounted) {
+        await xpDlg(context, 'Не удалось отключить',
+            'Проверьте соединение и повторите.');
+      }
+    } finally {
+      if (mounted) setState(() => _cloudConnectionChecking = false);
+    }
   }
 
   final _dotRows = const [
@@ -737,7 +816,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   : 'План',
               widget.entitlements.plan.label,
             ),
-            _infoRow('Роль', widget.organizationAccess.role.label),
+            _infoRow(
+                'Роль',
+                widget.organizationAccess.organizationId == null &&
+                        widget.entitlements.plan == PlanTier.pro
+                    ? 'Пользователь Pro'
+                    : widget.organizationAccess.role.label),
             _infoRow(
               'Организация',
               widget.organizationAccess.organizationName ??
@@ -853,7 +937,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 8),
             _notePanel(
               'Платный тариф неактивен. До его продления '
-              'применяются возможности бесплатного плана.',
+              'применяются возможности тарифа «Старт».',
             ),
           ],
           _infoRow('Роль', widget.organizationAccess.role.label),
@@ -883,11 +967,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ? 'без ограничения'
                   : '$customerSeatsLimit',
             ),
-          ] else
-            _infoRow(
-              'Мест в группе',
-              seatsLimit == null ? 'без ограничения' : '$seatsLimit',
-            ),
+          ],
           if (_canManageBilling)
             XpBtn(
               label: 'Открыть тариф и оплату',
@@ -1405,9 +1485,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final canAdminister = access.role == OrganizationRole.owner ||
         access.role == OrganizationRole.admin;
     if (access.role == OrganizationRole.personal) {
+      if (widget.entitlements.plan == PlanTier.pro) {
+        return _settingsPanel(
+          title: 'Группы Pro',
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _notePanel(
+                'Работайте самостоятельно или создайте группу в «Чат → Группы». У всех участников одинаковые права и собственный Pro.'),
+            const SizedBox(height: 8),
+            const Text(
+                'Каждый хранит свои файлы и оплачивает свои AI-запросы. Корпоративные роли в группе не назначаются.'),
+          ]),
+        );
+      }
       final planAllowsOrganization =
-          widget.entitlements.plan != PlanTier.free ||
-              widget.entitlements.legacyFallback;
+          widget.entitlements.plan == PlanTier.enterprise;
       return _settingsPanel(
         title: 'Создание организации',
         child:
@@ -1437,7 +1529,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           if (!planAllowsOrganization) ...[
             const SizedBox(height: 8),
-            _notePanel('Организация доступна начиная с плана Pro.'),
+            _notePanel(
+                'Организация с назначенными ролями доступна в Enterprise.'),
           ],
         ]),
       );
@@ -4939,80 +5032,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _inspectionSection() {
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      _settingsPanel(
-        title: 'Уровни проверки',
-        child: Column(children: [
+    return _settingsPanel(
+      title: 'Режим сравнения',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
           _toggleRow(
-            'Грубый уровень',
-            'фон, крупное цветовое отличие, пятна, общий тон',
-            true,
-            (_) {},
-            locked: true,
+            'Быстрая проверка',
+            'Сокращает время расчёта. Результат предварительный; мелкие дефекты могут быть пропущены.',
+            _compareSettings.fastComparisonEnabled,
+            (value) => setState(() {
+              _compareSettings = _compareSettings.copyWith(
+                fastComparisonEnabled: value,
+              );
+            }),
           ),
-          _toggleRow(
-            'Средний уровень',
-            'детали, лица, логотипы, предметы, локальные зоны',
-            true,
-            (_) {},
-            locked: true,
+          const SizedBox(height: 8),
+          const Text(
+            'Выключено — полное сравнение каждого пикселя. Включено — сравнение через пиксель. Изменение применяется к следующим проверкам после сохранения.',
+            style: TextStyle(fontSize: 12, height: 1.4),
           ),
-          _toggleRow(
-            'Точный уровень',
-            'точки, мусор, царапины, мелкие дефекты',
-            _fineDefectsEnabled,
-            (v) => setState(() => _fineDefectsEnabled = v),
-          ),
-          _toggleRow(
-            'ЧБ геометрия',
-            'контуры текста, штрихи, белая краска по черному',
-            _geometryEnabled,
-            (v) => setState(() => _geometryEnabled = v),
-          ),
-          _toggleRow(
-            'OCR / вычитка текста',
-            'сверка текста отдельно от цвета',
-            _ocrEnabled,
-            (v) => setState(() => _ocrEnabled = v),
-          ),
-          _toggleRow(
-            'AI заключение',
-            'короткий вывод для пользователя после расчетов',
-            _aiEnabled,
-            (v) => setState(() => _aiEnabled = v),
-          ),
-        ]),
-      ),
-      const SizedBox(height: 10),
-      _settingsPanel(
-        title: 'Обработка изображений',
-        child: Column(children: [
-          Row(children: [
-            const SizedBox(
-              width: 160,
-              child: Text('Качество JPEG', style: TextStyle(fontSize: 11)),
+          if (!widget.entitlements.allows(ProductCapability.exactDeltaE)) ...[
+            const SizedBox(height: 8),
+            const Text(
+              'Полное попиксельное сравнение недоступно в текущем тарифе.',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
-            Expanded(
-              child: Slider(
-                value: _quality,
-                min: 70,
-                max: 100,
-                divisions: 30,
-                activeColor: AppTheme.blue,
-                onChanged: (v) => setState(() => _quality = v),
-              ),
+          ],
+          const SizedBox(height: 16),
+          _toggleRow(
+            'Триматрикс',
+            'Включено — зонный расчёт Триматрикс. Выключено — попиксельное сравнение.',
+            _compareSettings.trimatrixEnabled,
+            (value) => setState(() {
+              _compareSettings =
+                  _compareSettings.copyWith(trimatrixEnabled: value);
+            }),
+          ),
+          if (_compareSettings.trimatrixEnabled)
+            const Text(
+              'Работает Триматрикс. Настройка быстрой проверки не применяется.',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
-            Text('${_quality.round()}%', style: const TextStyle(fontSize: 11)),
-          ]),
-          _numberGrid(const [
-            _NumberSpec('Макс. размер UI', '1600'),
-            _NumberSpec('Расчет тайла px', '512'),
-            _NumberSpec('Зона дефекта px', '64'),
-            _NumberSpec('Калибр. точек', '4-8'),
-          ]),
-        ]),
+        ],
       ),
-    ]);
+    );
   }
 
   Widget _storageSection() {
@@ -5027,7 +5091,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ? cloudStorage.configured
         : isGoogleProvider;
     final cloudAllowed = isPersonal
-        ? googleConfigured
+        ? googleConfigured &&
+            widget.entitlements.allows(ProductCapability.cloudAssets)
         : widget.entitlements.allows(ProductCapability.cloudAssets);
     final cloudConnected =
         _cloudConnection.state == CloudConnectionState.connected;
@@ -5055,6 +5120,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   : 'Файлы и история остаются только в этом браузере.',
               available: true,
             ),
+          if (isPersonal &&
+              !widget.entitlements.allows(ProductCapability.cloudAssets))
+            _notePanel(
+                'В тарифе «Старт» файлы хранятся на устройстве. Личный облачный архив доступен в Pro.'),
           if (isPersonal)
             _storageLocationOption(
               location: AssetStorageLocation.googleDrive,
@@ -5062,9 +5131,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
               title: 'Google Drive',
               subtitle: googleConfigured
                   ? '$cloudStatus Файлы попадут в личную папку Trimatrix.'
-                  : 'Для хостинга нужно задать Google OAuth Client ID.',
+                  : 'Google Drive ещё не настроен в этой установке Trimatrix.',
               available: cloudAllowed && cloudConnected,
             ),
+          if (isPersonal &&
+              widget.entitlements.allows(ProductCapability.cloudAssets)) ...[
+            _notePanel(cloudConnected &&
+                    _storageSettings.primaryLocation ==
+                        AssetStorageLocation.googleDrive
+                ? 'Чат использует подключённый Google Drive: скрепка → «Выбрать из моего облака». После выбора подтвердите доступ получателям — ссылка сформируется автоматически.'
+                : 'Подключите своё облако здесь. Затем в чате можно будет выбирать файлы и отправлять ссылки без копирования.'),
+            if (googleConfigured &&
+                (AppConfig.googlePickerApiKey.isEmpty ||
+                    AppConfig.googleCloudProjectNumber.isEmpty))
+              _notePanel(
+                  'Облачный архив доступен. Выбор файлов из чата ещё не настроен в этой установке.'),
+            if (widget.cloudSharingProfile != null) ...[
+              _infoRow('Получение файлов в группах',
+                  _cloudShareEmail ?? 'выключено'),
+              if (_cloudShareEmail != null)
+                TextButton(
+                    onPressed: _disableCloudSharing,
+                    child: const Text('Выключить получение файлов'))
+              else if (cloudConnected &&
+                  (_cloudConnection.accountLabel?.contains('@') ?? false))
+                TextButton(
+                    onPressed: _configureCloudSharing,
+                    child: const Text('Получать файлы в группах')),
+            ],
+            _notePanel(
+                'На iPhone можно пользоваться Google Drive. Постоянное подключение iCloud и создание ссылок iCloud в этой браузерной версии пока не реализованы.'),
+          ],
           if (isOrganization)
             _storageLocationOption(
               location: AssetStorageLocation.supabaseStorage,
@@ -5073,23 +5170,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
               subtitle: cloudAllowed
                   ? '$cloudStatus Эталон, образец, результат и протокол доступны организации.'
                   : 'Облачный архив не входит в текущий тариф.',
-              available: cloudAllowed && cloudConnected,
+              available: cloudAllowed &&
+                  cloudConnected &&
+                  cloudStorage?.location !=
+                      AssetStorageLocation.organizationDrive,
             ),
-          if (isOrganization)
+          if (isOrganization &&
+              cloudStorage?.location == AssetStorageLocation.organizationDrive)
             _storageLocationOption(
-              location: AssetStorageLocation.organizationDrive,
-              icon: Icons.dns_outlined,
-              title: 'Сервер организации',
-              subtitle:
-                  'Будет подключаться через Trimatrix Connector. Пароли и ключи не будут храниться в браузере.',
-              unavailableMessage:
-                  'Для своего сервера нужен Trimatrix Connector. До его установки организация продолжает работать с облаком Trimatrix.',
-            ),
+                location: AssetStorageLocation.organizationDrive,
+                icon: Icons.dns_outlined,
+                title: 'Сервер организации',
+                subtitle: 'Подключение управляется организацией. $cloudStatus',
+                available: cloudAllowed && cloudConnected),
+          if (isOrganization &&
+              widget.entitlements.plan == PlanTier.enterprise &&
+              widget.enterpriseConnectionService != null &&
+              (widget.organizationAccess.role == OrganizationRole.owner ||
+                  widget.organizationAccess.role == OrganizationRole.admin))
+            EnterpriseConnectionsPanel(
+                key: ValueKey(widget.organizationAccess.organizationId),
+                organizationId: widget.organizationAccess.organizationId!,
+                service: widget.enterpriseConnectionService!,
+                onChanged: widget.onAccessChanged),
           const SizedBox(height: 4),
           _notePanel(
             isGuest
                 ? 'Без входа в аккаунт Trimatrix не загружает изображения и протоколы в сеть.'
-                : 'Вход в Trimatrix и доступ к хранилищу — разные разрешения. Файлы отправляются только в выбранное хранилище.',
+                : 'Файлы сохраняются в вашем хранилище. Группа Pro не получает доступ к личному архиву: в чат вы передаёте только выбранные ссылки.',
           ),
           if (!isGuest) ...[
             const SizedBox(height: 10),
@@ -5144,7 +5252,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _infoRow(
             'Превью и карты',
             cloudSelected
-                ? 'карта отличий до 1280 px в выбранном хранилище'
+                ? isPersonal
+                    ? 'полная карта отличий в Google Drive'
+                    : 'карта отличий до 1280 px в выбранном хранилище'
                 : 'облачная отправка выключена',
           ),
           _infoRow('Права доступа', 'план + роль + доступ к работе'),
@@ -5576,29 +5686,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _saveSettings() async {
-    await CalibrationSettingsService.save(_calibrationSettings);
-    await CompareSettingsService.save(_compareSettings);
-    await ColorMeasurementSettingsService.save(_colorMeasurementSettings);
-    await CameraCaptureSettingsService.save(_cameraCaptureSettings);
-    await StorageSettingsService.save(
-      _storageSettings,
-      scope: _storageScope,
-    );
-    await widget.onStorageChanged?.call();
-    if (!mounted) return;
-    final location = _storageSettings.primaryLocation;
-    final cloudSelected = location != AssetStorageLocation.device;
-    final provider = location == AssetStorageLocation.googleDrive
-        ? 'Google Drive'
-        : 'облаке Trimatrix';
-    xpDlg(
-      context,
-      'Сохранено',
-      cloudSelected
-          ? 'Новые протоколы, эталоны, образцы и результаты '
-              'будут сохраняться в $provider.'
-          : 'Настройки применены локально. Изображения и протоколы остаются на устройстве.',
-    );
+    try {
+      await CalibrationSettingsService.save(_calibrationSettings);
+      await CompareSettingsService.save(_compareSettings);
+      await ColorMeasurementSettingsService.save(_colorMeasurementSettings);
+      await CameraCaptureSettingsService.save(_cameraCaptureSettings);
+      await StorageSettingsService.save(
+        _storageSettings,
+        scope: _storageScope,
+      );
+      await widget.onStorageChanged?.call();
+      if (!mounted) return;
+      final location = _storageSettings.primaryLocation;
+      final cloudSelected = location != AssetStorageLocation.device;
+      final provider = location == AssetStorageLocation.googleDrive
+          ? 'Google Drive'
+          : 'облаке Trimatrix';
+      xpDlg(
+        context,
+        'Настройки сохранены',
+        cloudSelected
+            ? 'Новые протоколы, эталоны, образцы и результаты: $provider. '
+                'Это выбор места хранения, а не подтверждение отправки файлов. '
+                'Состояние отправки показано в столбце «Хранение» проверки.'
+            : 'Настройки применены локально. Изображения и протоколы остаются на устройстве.',
+      );
+    } catch (e) {
+      if (mounted) await xpDlg(context, 'Настройки не сохранены', e.toString());
+    }
   }
 
   Future<void> _resetSettings() async {
@@ -5606,15 +5721,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         context, 'Сбросить?', 'Вернуть базовые производственные настройки?');
     if (!ok || !mounted) return;
     setState(() {
-      _quality = 96;
-      _aiEnabled = false;
       _history = true;
       _notify = true;
       _barcodeEnabled = true;
       _barcodeValueMatch = true;
-      _ocrEnabled = true;
-      _geometryEnabled = true;
-      _fineDefectsEnabled = true;
       _cameraMode = 'Встроенная камера ноутбука';
       _captureResolution = '3840 x 2160';
       _colorProfile = 'ISO Coated v2 / FOGRA39';

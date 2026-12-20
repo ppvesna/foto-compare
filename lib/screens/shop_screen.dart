@@ -56,7 +56,7 @@ class _ShopScreenState extends State<ShopScreen> {
     },
     {
       'icon': '🎁',
-      'name': 'Бесплатный план',
+      'name': 'Старт',
       'desc': 'Базовые функции. Уже активен.',
       'price': 'Бесплатно',
       'badge': 'Активен ✓',
@@ -83,7 +83,7 @@ class _ShopScreenState extends State<ShopScreen> {
               label: 'Мои покупки',
               icon: '🛍️',
               onTap: () =>
-                  xpDlg(context, 'Мои покупки', 'Активный план: Бесплатный')),
+                  xpDlg(context, 'Мои покупки', 'Активный план: Старт')),
           XpMenuItem(
               label: 'Восстановить покупки',
               icon: '🔄',
@@ -159,7 +159,7 @@ class _ShopScreenState extends State<ShopScreen> {
       )),
 
       XpStatusBar(
-          left: '${_items.length} предложений · EUR', right: '👤 Бесплатный'),
+          left: '${_items.length} предложений · EUR', right: '👤 Старт'),
     ]);
   }
 

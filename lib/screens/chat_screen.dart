@@ -3,8 +3,13 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import '../services/open_shared_file_link_stub.dart'
+    if (dart.library.html) '../services/open_shared_file_link_web.dart'
+    as shared_links;
 import '../config/app_theme.dart';
 import '../features/chat/chat.dart';
+import '../capabilities/storage/domain/cloud_file_sharing.dart';
 import '../features/protocols/protocols.dart';
 import '../widgets/xp_widgets.dart';
 
@@ -25,12 +30,15 @@ class ChatScreen extends StatefulWidget {
   final String? initialJobId;
   final ChatThreadKind? initialThreadKind;
   final bool canManageTeams;
+  final bool proGroups;
   final bool canManageCustomerChatAccess;
   final bool showOrganizationService;
   final bool canShareInspectionAssets;
   final ProtocolCloudRepository? protocolCloudRepository;
   final ChatRepository? chatRepository;
   final ChatAttachmentPicker? attachmentPicker;
+  final CloudFileSharing? cloudFileSharing;
+  final VoidCallback? onOpenStorage;
 
   const ChatScreen({
     super.key,
@@ -42,12 +50,15 @@ class ChatScreen extends StatefulWidget {
     this.initialJobId,
     this.initialThreadKind,
     this.canManageTeams = false,
+    this.proGroups = false,
     this.canManageCustomerChatAccess = false,
     this.showOrganizationService = false,
     this.canShareInspectionAssets = false,
     this.protocolCloudRepository,
     this.chatRepository,
     this.attachmentPicker,
+    this.cloudFileSharing,
+    this.onOpenStorage,
   });
 
   @override
@@ -471,7 +482,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final subscriptions = List.of(_messageSubscriptions);
     _messageSubscriptions.clear();
     for (final subscription in subscriptions) {
-      await subscription.cancel();
+      // cancel() stops delivery immediately; its Future only waits for cleanup.
+      // Do not block opening another chat on the previous stream's cleanup.
+      unawaited(subscription.cancel().catchError((Object _) {}));
     }
   }
 
@@ -614,10 +627,12 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
     _serverThreadsRefreshing = true;
-    final activeThreadId = _activeServerThread?.id;
     try {
       final threads = await repository.listThreads();
       if (!mounted) return;
+      // A group/direct chat may have been selected while Realtime was loading.
+      // Preserve the current selection, rather than restoring the previous one.
+      final activeThreadId = _activeServerThread?.id;
       final preservedIndex = activeThreadId == null
           ? -1
           : threads.indexWhere((thread) => thread.id == activeThreadId);
@@ -1049,6 +1064,17 @@ class _ChatScreenState extends State<ChatScreen> {
       padding: EdgeInsets.fromLTRB(10, 0, 10, compact ? 5 : 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _chatSectionTabs(),
+        if (widget.proGroups &&
+            widget.canManageTeams &&
+            _chatSection == _ChatSection.teams) ...[
+          const SizedBox(height: 7),
+          FilledButton.icon(
+            key: const ValueKey('create-chat-team'),
+            onPressed: _teamActionBusy ? null : () => _showTeamDialog(),
+            icon: const Icon(Icons.group_add_outlined, size: 18),
+            label: const Text('Создать группу Pro'),
+          ),
+        ],
         if (_chatSection != _ChatSection.service) ...[
           const SizedBox(height: 7),
           Row(children: [
@@ -1063,7 +1089,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   decoration: InputDecoration(
                     hintText: switch (_chatSection) {
                       _ChatSection.personal => 'Найти человека',
-                      _ChatSection.teams => 'Найти команду',
+                      _ChatSection.teams =>
+                        widget.proGroups ? 'Найти группу' : 'Найти команду',
                       _ChatSection.works => 'Код работы или заказчик',
                       _ChatSection.service => '',
                     },
@@ -1189,7 +1216,7 @@ class _ChatScreenState extends State<ChatScreen> {
         final selected = section == _chatSection;
         final label = switch (section) {
           _ChatSection.personal => 'Личные',
-          _ChatSection.teams => 'Команды',
+          _ChatSection.teams => widget.proGroups ? 'Группы' : 'Команды',
           _ChatSection.works => 'Работы',
           _ChatSection.service => 'Служебные',
         };
@@ -1553,43 +1580,47 @@ class _ChatScreenState extends State<ChatScreen> {
           _avatar(title, color, size: 40),
           const SizedBox(width: 9),
           Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
+            child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-                Text(
-                  time,
-                  style: const TextStyle(fontSize: 9, color: Colors.black45),
-                ),
-                if (serverThread?.kind == ChatThreadKind.team &&
-                    serverThread!.canManage &&
-                    widget.canManageTeams)
-                  _teamMenu(serverThread),
-              ]),
-              const SizedBox(height: 3),
-              Row(children: [
-                Expanded(
-                  child: Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 10, color: Colors.black54),
-                  ),
-                ),
-                if (unread > 0) _unread(unread),
-              ]),
-            ]),
+                    Text(
+                      time,
+                      style:
+                          const TextStyle(fontSize: 9, color: Colors.black45),
+                    ),
+                  ]),
+                  const SizedBox(height: 3),
+                  Row(children: [
+                    Expanded(
+                      child: Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 10, color: Colors.black54),
+                      ),
+                    ),
+                    if (unread > 0) _unread(unread),
+                  ]),
+                ]),
           ),
+          if (serverThread?.kind == ChatThreadKind.team &&
+              serverThread!.canManage &&
+              widget.canManageTeams)
+            _teamMenu(serverThread),
         ]),
       ),
     );
@@ -1892,6 +1923,7 @@ class _ChatScreenState extends State<ChatScreen> {
       text: message.text,
       isMine: message.senderId == widget.currentUserId,
       attachment: message.attachment,
+      sharedFileLink: SharedFileLink.tryParse(message.text),
       audienceLabel: audienceLabel,
     );
   }
@@ -1975,7 +2007,25 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ],
               const SizedBox(height: 7),
-              if (message.text.isNotEmpty)
+              if (message.sharedFileLink != null)
+                OutlinedButton.icon(
+                  key: const ValueKey('open-author-file-link'),
+                  icon: const Icon(Icons.open_in_new, size: 17),
+                  label: Text(
+                      'Открыть файл · ${message.sharedFileLink!.uri.host}'),
+                  onPressed: () async {
+                    final uri = message.sharedFileLink!.uri;
+                    if (!shared_links.openSharedFileLink(uri)) {
+                      await Clipboard.setData(
+                          ClipboardData(text: uri.toString()));
+                      if (mounted) {
+                        await xpDlg(context, 'Ссылка скопирована',
+                            'Откройте её в браузере.');
+                      }
+                    }
+                  },
+                )
+              else if (message.text.isNotEmpty)
                 Text(
                   message.text,
                   style: const TextStyle(fontSize: 12, height: 1.35),
@@ -2163,6 +2213,7 @@ class _ChatScreenState extends State<ChatScreen> {
         !_usesServerChat && _chats[_activeChat].kind == _ChatKind.approval;
     final attachmentTarget = _workMessageTarget;
     final showAttachmentButton = !_usesServerChat ||
+        (widget.proGroups && attachmentTarget != null) ||
         (attachmentTarget?.organizationId != null &&
             attachmentTarget!.kind != ChatThreadKind.personal);
     return Container(
@@ -2304,7 +2355,9 @@ class _ChatScreenState extends State<ChatScreen> {
     if (repository == null || _teamActionBusy) return;
     setState(() => _teamActionBusy = true);
     try {
-      final contacts = (await repository.searchContacts('', limit: 100))
+      var contacts = (widget.proGroups
+              ? <ChatContact>[]
+              : await repository.searchContacts('', limit: 100))
           .where((contact) => contact.canAddToTeam)
           .toList(growable: false);
       final existingMembers = thread == null
@@ -2312,13 +2365,29 @@ class _ChatScreenState extends State<ChatScreen> {
           : await repository.listTeamMembers(thread.id);
       if (!mounted) return;
       final nameController = TextEditingController(text: thread?.title ?? '');
+      if (widget.proGroups) {
+        contacts = existingMembers
+            .where((m) => m.userId != widget.currentUserId)
+            .map((m) => ChatContact(
+                  userId: m.userId,
+                  displayName: m.displayName,
+                  nickname: m.nickname,
+                  roleLabel: 'Участник Pro',
+                  canAddToTeam: true,
+                ))
+            .toList();
+      }
+      var searchVersion = 0;
+      Timer? groupSearchTimer;
       final selected = existingMembers.map((member) => member.userId).toSet();
       String? validation;
       final draft = await showDialog<_TeamDraft>(
         context: context,
         builder: (dialogContext) => StatefulBuilder(
           builder: (context, setDialogState) => AlertDialog(
-            title: Text(thread == null ? 'Новая команда' : 'Изменить команду'),
+            title: Text(widget.proGroups
+                ? (thread == null ? 'Новая группа Pro' : 'Изменить группу Pro')
+                : (thread == null ? 'Новая команда' : 'Изменить команду')),
             content: SizedBox(
               width: 520,
               height: 420,
@@ -2329,6 +2398,44 @@ class _ChatScreenState extends State<ChatScreen> {
                   autofocus: true,
                   decoration: const InputDecoration(labelText: 'Название'),
                 ),
+                if (widget.proGroups) ...[
+                  const SizedBox(height: 8),
+                  TextField(
+                    key: const ValueKey('pro-group-member-search'),
+                    decoration: const InputDecoration(
+                        labelText: 'Найти участника Pro по нику'),
+                    onChanged: (query) {
+                      groupSearchTimer?.cancel();
+                      final version = ++searchVersion;
+                      groupSearchTimer =
+                          Timer(const Duration(milliseconds: 300), () async {
+                        try {
+                          final found = await repository.searchContacts(query,
+                              limit: 100);
+                          if (!dialogContext.mounted ||
+                              version != searchVersion) {
+                            return;
+                          }
+                          setDialogState(() {
+                            final retained = contacts
+                                .where((c) => selected.contains(c.userId));
+                            contacts = {
+                              for (final c in [...retained, ...found])
+                                c.userId: c
+                            }.values.toList();
+                            validation = null;
+                          });
+                        } catch (_) {
+                          if (dialogContext.mounted &&
+                              version == searchVersion) {
+                            setDialogState(() => validation =
+                                'Не удалось найти участников Pro. Повторите поиск.');
+                          }
+                        }
+                      });
+                    },
+                  ),
+                ],
                 const SizedBox(height: 10),
                 const Align(
                   alignment: Alignment.centerLeft,
@@ -2340,9 +2447,11 @@ class _ChatScreenState extends State<ChatScreen> {
                 const SizedBox(height: 5),
                 Flexible(
                   child: contacts.isEmpty
-                      ? const Padding(
-                          padding: EdgeInsets.all(16),
-                          child: Text('Нет доступных сотрудников.'),
+                      ? Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Text(widget.proGroups
+                              ? 'Введите ник участника Pro (не меньше двух символов).'
+                              : 'Нет доступных сотрудников.'),
                         )
                       : ListView.builder(
                           shrinkWrap: true,
@@ -2415,6 +2524,7 @@ class _ChatScreenState extends State<ChatScreen> {
       // The dialog still paints during its reverse transition. Keep the
       // controller alive until that route is fully gone.
       await Future<void>.delayed(const Duration(milliseconds: 250));
+      groupSearchTimer?.cancel();
       nameController.dispose();
       if (draft == null) return;
       final threadId = thread == null
@@ -2567,6 +2677,27 @@ class _ChatScreenState extends State<ChatScreen> {
                       onTap: _openCloudPreview,
                     ),
                   ],
+                  if (widget.proGroups &&
+                      target != null &&
+                      target.kind != ChatThreadKind.personal &&
+                      widget.cloudFileSharing != null)
+                    _attachmentAction(
+                        context: sheetContext,
+                        icon: Icons.cloud_outlined,
+                        title: 'Выбрать из моего облака',
+                        subtitle: 'Подключение в «Настройки → Хранение»',
+                        key: const ValueKey('chat-cloud-file-action'),
+                        onTap: _shareCloudFile),
+                  if (widget.proGroups && target != null)
+                    _attachmentAction(
+                      context: sheetContext,
+                      icon: Icons.link,
+                      title: 'Ссылка на файл',
+                      subtitle:
+                          'Файл остаётся в вашем Google Drive или другом хранилище',
+                      key: const ValueKey('chat-author-file-link-action'),
+                      onTap: _shareAuthorFileLink,
+                    ),
                   if (canAttachFile)
                     _attachmentAction(
                       context: sheetContext,
@@ -2583,6 +2714,146 @@ class _ChatScreenState extends State<ChatScreen> {
         );
       },
     );
+  }
+
+  Future<void> _shareCloudFile() async {
+    final service = widget.cloudFileSharing;
+    final repository = widget.chatRepository;
+    final thread = _workMessageTarget;
+    if (service == null ||
+        repository == null ||
+        thread == null ||
+        _sendingMessage) {
+      return;
+    }
+    setState(() => _sendingMessage = true);
+    try {
+      final share = await service.pick(thread.id);
+      if (share == null || !mounted) return;
+      setState(() => _sendingMessage = false);
+      final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+                title: const Text('Отправить файл из Google Drive?'),
+                content: SizedBox(
+                    width: 440,
+                    child: SingleChildScrollView(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                          Text(share.fileName,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 12),
+                          const Text('Добавить доступ на просмотр:'),
+                          for (final recipient in share.recipients)
+                            Text('${recipient.label} · ${recipient.email}'),
+                          const SizedBox(height: 12),
+                          const Text(
+                              'В чат будет отправлена ссылка. Файл остаётся в вашем облаке. Прежние разрешения сохраняются; вы сможете отозвать доступ в Google Drive.'),
+                        ]))),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(dialogContext, false),
+                      child: const Text('Отмена')),
+                  FilledButton(
+                      key: const ValueKey('confirm-cloud-file-share'),
+                      onPressed: () => Navigator.pop(dialogContext, true),
+                      child: const Text('Предоставить доступ и отправить'))
+                ],
+              ));
+      if (confirmed != true || !mounted) return;
+      setState(() => _sendingMessage = true);
+      final url = await service.grantReadAccess(share);
+      await repository.sendText(threadId: thread.id, text: url.toString());
+    } catch (error) {
+      if (mounted) {
+        setState(() => _sendingMessage = false);
+        final open = await showDialog<bool>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+                  title: const Text('Не удалось отправить файл'),
+                  content:
+                      Text(error.toString().replaceFirst('Bad state: ', '')),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(dialogContext, false),
+                        child: const Text('Закрыть')),
+                    if (widget.onOpenStorage != null)
+                      TextButton(
+                          onPressed: () => Navigator.pop(dialogContext, true),
+                          child: const Text('Открыть настройки хранения'))
+                  ],
+                ));
+        if (open == true && mounted) widget.onOpenStorage?.call();
+      }
+    } finally {
+      if (mounted) setState(() => _sendingMessage = false);
+    }
+  }
+
+  Future<void> _shareAuthorFileLink() async {
+    final repository = widget.chatRepository;
+    final thread = _workMessageTarget;
+    if (!widget.proGroups ||
+        repository == null ||
+        thread == null ||
+        _sendingMessage) {
+      return;
+    }
+    final controller = TextEditingController();
+    String? error;
+    final link = await showDialog<SharedFileLink>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+          builder: (context, update) => AlertDialog(
+                title: const Text('Поделиться файлом'),
+                content: SizedBox(
+                    width: 440,
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      const Text(
+                          'Вставьте ссылку на выбранный файл. Доступ для участников задаётся в вашем хранилище.'),
+                      const SizedBox(height: 10),
+                      TextField(
+                          key: const ValueKey('author-file-url'),
+                          controller: controller,
+                          decoration: InputDecoration(
+                              labelText: 'Ссылка HTTPS', errorText: error)),
+                    ])),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      child: const Text('Отмена')),
+                  FilledButton(
+                      key: const ValueKey('send-author-file-link'),
+                      onPressed: () {
+                        final parsed = SharedFileLink.tryParse(controller.text);
+                        if (parsed == null) {
+                          update(() =>
+                              error = 'Введите полную ссылку HTTPS на файл.');
+                          return;
+                        }
+                        Navigator.pop(dialogContext, parsed);
+                      },
+                      child: const Text('Отправить')),
+                ],
+              )),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    controller.dispose();
+    if (link == null || !mounted) return;
+    setState(() => _sendingMessage = true);
+    try {
+      await repository.sendText(threadId: thread.id, text: link.uri.toString());
+    } catch (_) {
+      if (mounted) {
+        await xpDlg(context, 'Не удалось отправить ссылку',
+            'Повторите отправку. Файл остаётся в вашем хранилище.');
+      }
+    } finally {
+      if (mounted) setState(() => _sendingMessage = false);
+    }
   }
 
   Future<void> _pickAndSendAttachment() async {
@@ -3470,6 +3741,7 @@ class _ChatMessage {
   final _SharedCheckCard? card;
   final _ApprovalCard? approvalCard;
   final ChatAttachment? attachment;
+  final SharedFileLink? sharedFileLink;
 
   const _ChatMessage({
     required this.author,
@@ -3481,6 +3753,7 @@ class _ChatMessage {
     this.card,
     this.approvalCard,
     this.attachment,
+    this.sharedFileLink,
   });
 }
 

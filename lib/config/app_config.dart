@@ -18,6 +18,11 @@ class AppConfig {
     'GOOGLE_OAUTH_CLIENT_ID',
   );
 
+  static const googlePickerApiKey =
+      String.fromEnvironment('GOOGLE_PICKER_API_KEY');
+  static const googleCloudProjectNumber =
+      String.fromEnvironment('GOOGLE_CLOUD_PROJECT_NUMBER');
+
   // AI
   static const String aiApiKey = '';
   static const String aiModel = 'claude-sonnet-4-20250514';

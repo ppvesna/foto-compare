@@ -1,3 +1,4 @@
+import 'package:photo_compare/capabilities/storage/domain/cloud_file_sharing.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_compare/capabilities/storage/storage.dart';
@@ -7,8 +8,121 @@ import 'package:photo_compare/features/chat/chat.dart';
 import 'package:photo_compare/features/organization/organization.dart';
 import 'package:photo_compare/screens/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:photo_compare/services/compare_settings_service.dart';
 
 void main() {
+  for (final allow in [false, true]) {
+    testWidgets('cloud receiving email requires consent: $allow',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1440, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+      final profile = _SharingProfile();
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: SettingsScreen(
+        entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+        organizationAccess: OrganizationAccess.personal(),
+        historyOwnerId: 'pro-user',
+        initialSection: 11,
+        cloudStorage: _EmailCloud(),
+        cloudSharingProfile: profile,
+        onAccessChanged: () async {},
+        onStorageChanged: () async {},
+      ))));
+      await tester.pumpAndSettle();
+      await tester
+          .ensureVisible(find.byKey(const ValueKey('check-supabase-storage')));
+      await tester.tap(find.byKey(const ValueKey('check-supabase-storage')));
+      await tester.pumpAndSettle();
+      expect(profile.saved, isEmpty);
+      expect(find.text('Google Drive подключён'), findsOneWidget);
+      await tester.tap(allow
+          ? find.byKey(const ValueKey('enable-cloud-group-files'))
+          : find.text('Только хранение'));
+      await tester.pumpAndSettle();
+      expect(profile.saved, [allow ? 'drive-owner@example.invalid' : null]);
+      final settings = await StorageSettingsService.load(
+          scope: StorageSettingsScope.personal('pro-user'));
+      expect(settings.primaryLocation, AssetStorageLocation.googleDrive);
+    });
+  }
+
+  testWidgets('connecting personal cloud saves it immediately for chat',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    var changed = 0;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsScreen(
+      entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+      organizationAccess: OrganizationAccess.personal(),
+      historyOwnerId: 'pro-user',
+      initialSection: 11,
+      cloudStorage:
+          MockCloudStorage(location: AssetStorageLocation.googleDrive),
+      onAccessChanged: () async {},
+      onStorageChanged: () async {
+        changed++;
+      },
+    ))));
+    await tester.pumpAndSettle();
+    await tester
+        .ensureVisible(find.byKey(const ValueKey('check-supabase-storage')));
+    await tester.tap(find.byKey(const ValueKey('check-supabase-storage')));
+    await tester.pumpAndSettle();
+    final settings = await StorageSettingsService.load(
+        scope: StorageSettingsScope.personal('pro-user'));
+    expect(settings.primaryLocation, AssetStorageLocation.googleDrive);
+    expect(changed, 1);
+    expect(find.text('Облако доступно'), findsOneWidget);
+  });
+
+  testWidgets('inspection saves pixel and Trimatrix switches independently',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    Widget screen() => MaterialApp(
+            home: Scaffold(
+                body: SettingsScreen(
+          initialSection: 10,
+          organizationAccess: OrganizationAccess.personal(),
+          onAccessChanged: () async {},
+          entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+        )));
+    await tester.pumpWidget(screen());
+    await tester.pumpAndSettle();
+    expect(find.text('Быстрая проверка'), findsOneWidget);
+    expect(find.byType(Switch), findsNWidgets(2));
+    expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
+    expect(find.text('Грубый уровень'), findsNothing);
+    expect(find.text('Качество JPEG'), findsNothing);
+    expect(find.text('AI заключение'), findsNothing);
+    expect(find.text('Триматрикс'), findsOneWidget);
+    await tester.tap(find.byType(Switch).last);
+    await tester.pumpAndSettle();
+    expect(
+        find.text(
+            'Работает Триматрикс. Настройка быстрой проверки не применяется.'),
+        findsOneWidget);
+    await tester.tap(find.byType(Switch).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    final saved = await CompareSettingsService.load();
+    expect(saved.fastComparisonEnabled, isTrue);
+    expect(saved.trimatrixEnabled, isTrue);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(screen());
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch).first).value, isTrue);
+    expect(tester.widget<Switch>(find.byType(Switch).last).value, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'camera section directly shows profiles without an extra opening step',
       (tester) async {
@@ -277,7 +391,7 @@ void main() {
     expect(find.text('Текущий доступ'), findsOneWidget);
     expect(find.text('Личный план'), findsWidgets);
     expect(find.text('Рабочий план'), findsWidgets);
-    expect(find.text('Бесплатный'), findsWidgets);
+    expect(find.text('Старт'), findsWidgets);
     expect(find.text('Pro'), findsWidgets);
     expect(find.text('Сотрудник'), findsWidgets);
     expect(find.text('vesna'), findsOneWidget);
@@ -330,7 +444,7 @@ void main() {
     expect(find.text('30.07.2026'), findsNothing);
     expect(find.textContaining('истёк 30.07.2026'), findsOneWidget);
     expect(
-      find.textContaining('применяются возможности бесплатного плана'),
+      find.textContaining('применяются возможности тарифа «Старт»'),
       findsOneWidget,
     );
   });
@@ -365,7 +479,7 @@ void main() {
     expect(find.text('На этом устройстве'), findsNothing);
     expect(find.text('Облако Trimatrix'), findsWidgets);
     expect(find.text('Google Drive'), findsNothing);
-    expect(find.text('Сервер организации'), findsOneWidget);
+    expect(find.text('Сервер организации'), findsNothing); // Enterprise only.
     expect(find.text('Синхронизация с сервером'), findsNothing);
 
     await tester.tap(
@@ -1535,7 +1649,25 @@ void main() {
     expect(find.text('Сохранить изменения'), findsOneWidget);
   });
 
-  testWidgets('personal Pro user creates an organization and becomes owner',
+  testWidgets('personal Pro uses equal groups instead of corporate roles',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsScreen(
+      initialSection: 3,
+      entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+      organizationAccess: OrganizationAccess.personal(),
+      onAccessChanged: () async {},
+    ))));
+    await tester.pumpAndSettle();
+    expect(find.text('Группы Pro'), findsOneWidget);
+    expect(find.text('Создать организацию'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Enterprise user creates an organization and becomes owner',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1440, 1000));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1546,7 +1678,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: SettingsScreen(
-            entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+            entitlements: EntitlementSnapshot.forPlan(PlanTier.enterprise),
             organizationAccess: OrganizationAccess.forRole(
               organizationId: null,
               role: OrganizationRole.personal,
@@ -1815,4 +1947,23 @@ void main() {
       'Смена тест',
     );
   });
+}
+
+class _SharingProfile implements CloudSharingProfile {
+  final saved = <String?>[];
+  @override
+  Future<String?> loadEmail() async => null;
+  @override
+  Future<void> publishEmail(String? email) async {
+    saved.add(email);
+  }
+}
+
+class _EmailCloud extends MockCloudStorage {
+  _EmailCloud() : super(location: AssetStorageLocation.googleDrive);
+  @override
+  Future<CloudConnection> connect() async =>
+      currentConnection = const CloudConnection(
+          state: CloudConnectionState.connected,
+          accountLabel: 'drive-owner@example.invalid');
 }

@@ -15,11 +15,13 @@ class SupabaseChatRepository implements ChatRepository {
   final SupabaseClient client;
   final String currentUserId;
   final CloudStorage storage;
+  final bool proGroups;
 
   SupabaseChatRepository(
     this.client, {
     required this.currentUserId,
     required this.storage,
+    this.proGroups = false,
   });
 
   @override
@@ -30,10 +32,14 @@ class SupabaseChatRepository implements ChatRepository {
   @override
   Future<List<ChatThread>> listThreads() async {
     Object? response;
-    try {
-      response = await client.rpc('list_accessible_chat_threads_v3');
-    } catch (_) {
-      response = await client.rpc('list_accessible_chat_threads_v2');
+    if (proGroups) {
+      response = await client.rpc('pro_list_threads_v1');
+    } else {
+      try {
+        response = await client.rpc('list_accessible_chat_threads_v3');
+      } catch (_) {
+        response = await client.rpc('list_accessible_chat_threads_v2');
+      }
     }
     final rows = response is List ? response : const [];
     return rows
@@ -67,7 +73,7 @@ class SupabaseChatRepository implements ChatRepository {
     int limit = 30,
   }) async {
     final response = await client.rpc(
-      'search_chat_contacts_v1',
+      proGroups ? 'pro_search_contacts_v1' : 'search_chat_contacts_v1',
       params: {
         'search_text': query.trim(),
         'result_limit': limit,
@@ -88,7 +94,7 @@ class SupabaseChatRepository implements ChatRepository {
   @override
   Future<String> openDirectThread(String userId) async {
     final response = await client.rpc(
-      'open_direct_chat_v1',
+      proGroups ? 'pro_open_direct_v1' : 'open_direct_chat_v1',
       params: {'target_user': userId},
     );
     return response as String;
@@ -97,7 +103,7 @@ class SupabaseChatRepository implements ChatRepository {
   @override
   Future<List<ChatTeamMember>> listTeamMembers(String threadId) async {
     final response = await client.rpc(
-      'list_chat_team_members_v1',
+      proGroups ? 'pro_list_members_v1' : 'list_chat_team_members_v1',
       params: {'target_group': threadId},
     );
     return (response as List? ?? const []).whereType<Map>().map((item) {
@@ -116,7 +122,7 @@ class SupabaseChatRepository implements ChatRepository {
     required List<String> memberUserIds,
   }) async {
     final response = await client.rpc(
-      'create_chat_team_v1',
+      proGroups ? 'pro_create_group_v1' : 'create_chat_team_v1',
       params: {
         'team_name': name.trim(),
         'member_user_ids': memberUserIds,
@@ -132,7 +138,7 @@ class SupabaseChatRepository implements ChatRepository {
     required List<String> memberUserIds,
   }) async {
     await client.rpc(
-      'update_chat_team_v1',
+      proGroups ? 'pro_update_group_v1' : 'update_chat_team_v1',
       params: {
         'target_group': threadId,
         'team_name': name.trim(),
@@ -144,21 +150,22 @@ class SupabaseChatRepository implements ChatRepository {
   @override
   Future<void> archiveTeam(String threadId) async {
     await client.rpc(
-      'archive_chat_team_v1',
-      params: {'target_group': threadId},
+      proGroups ? 'pro_archive_group_v1' : 'archive_chat_team_v1',
+      params: {'target_group': threadId, if (proGroups) 'archived': true},
     );
   }
 
   @override
   Future<void> restoreTeam(String threadId) async {
     await client.rpc(
-      'restore_chat_team_v1',
-      params: {'target_group': threadId},
+      proGroups ? 'pro_archive_group_v1' : 'restore_chat_team_v1',
+      params: {'target_group': threadId, if (proGroups) 'archived': false},
     );
   }
 
   @override
   Future<List<CustomerShareCandidate>> listCustomerShareCandidates() async {
+    if (proGroups) return const [];
     final response = await client.rpc('list_customer_share_candidates_v1');
     final rows = response is List ? response : const [];
     return rows
@@ -306,7 +313,7 @@ class SupabaseChatRepository implements ChatRepository {
       throw StateError('Attachments are unavailable in this conversation');
     }
 
-    final assetId = 'chat-${const Uuid().v4()}';
+    var assetId = 'chat-${const Uuid().v4()}';
     final scope = organizationChat
         ? CloudAssetScope.organizationChat(
             organizationId: organizationId,
@@ -321,7 +328,7 @@ class SupabaseChatRepository implements ChatRepository {
                 organizationId: organizationId,
                 jobId: jobId,
               );
-    final attachment = ChatAttachment(
+    var attachment = ChatAttachment(
       assetId: assetId,
       fileName: fileName,
       mimeType: upload.mimeType.trim().isEmpty
@@ -333,7 +340,7 @@ class SupabaseChatRepository implements ChatRepository {
       threadId: organizationChat ? threadId : '',
       internal: internal,
     );
-    await storage.upload(
+    final storedAsset = await storage.upload(
       CloudAssetUpload(
         id: assetId,
         name: fileName,
@@ -342,6 +349,16 @@ class SupabaseChatRepository implements ChatRepository {
         scope: scope,
       ),
     );
+    assetId = storedAsset.id;
+    attachment = ChatAttachment(
+        assetId: assetId,
+        fileName: attachment.fileName,
+        mimeType: attachment.mimeType,
+        sizeBytes: attachment.sizeBytes,
+        organizationId: attachment.organizationId,
+        jobId: attachment.jobId,
+        threadId: attachment.threadId,
+        internal: attachment.internal);
     try {
       final row = await client
           .from('chat_messages')

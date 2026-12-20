@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Trimatrix Enterprise connector v1. Run behind an HTTPS reverse proxy.
+No platform JWT or provider credential is accepted from a browser.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+MAX_BODY = 24 * 1024 * 1024
+
+
+class Connector:
+    def __init__(self, *, secret, audience, organization, root, agent_url='', agent_token=''):
+        if len(secret) < 32 or not audience.startswith('https://') or not organization:
+            raise ValueError('Configure secret (32+ characters), HTTPS URL and organization')
+        self.secret = secret.encode()
+        self.audience = audience.rstrip('/')
+        self.organization = organization
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.agent_url = agent_url
+        self.agent_token = agent_token
+
+    def digest(self, value):
+        return hmac.new(self.secret, value.encode(), hashlib.sha256).hexdigest()
+
+    def authorize(self, ticket, kind, operation):
+        encoded, signature = ticket.split('.')
+        if not hmac.compare_digest(self.digest(encoded), signature):
+            raise PermissionError('Invalid signature')
+        payload = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
+        if (payload.get('v') != 1 or payload.get('iss') != 'trimatrix'
+                or payload.get('aud') != self.audience or payload.get('org') != self.organization
+                or payload.get('kind') != kind or payload.get('op') != operation
+                or not isinstance(payload.get('exp'), int)
+                or not time.time() <= payload['exp'] <= time.time() + 125
+                or not payload.get('sub') or not payload.get('nonce')):
+            raise PermissionError('Expired or mismatched ticket')
+        return payload
+
+    def path(self, key):
+        if not isinstance(key, str) or not key.startswith('organizations/' + self.organization + '/'):
+            raise PermissionError('Invalid organization path')
+        segments = key.split('/')
+        if any(s in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9._-]+', s) for s in segments):
+            raise PermissionError('Invalid path segment')
+        path = self.root.joinpath(*segments)
+        # Reject symlinks, including dangling links, before resolution.
+        for parent in (path, *path.parents):
+            if parent == self.root:
+                break
+            if parent.is_symlink():
+                raise PermissionError('Symlink paths are prohibited')
+        if not path.resolve().is_relative_to(self.root):
+            raise PermissionError('Path leaves storage root')
+        return path
+
+    def execute(self, kind, operation, ticket, body):
+        payload = self.authorize(ticket, kind, operation)
+        if operation == 'health':
+            if kind == 'agent' and not self.agent_url:
+                raise RuntimeError('Agent adapter is not configured')
+            return {'protocol': 'trimatrix-connector-v1',
+                    'proof': self.digest('trimatrix-connector-v1:' + payload['nonce'] + ':' + kind)}
+        if kind == 'storage' and operation in ('upload', 'download', 'delete'):
+            if body.get('key') != payload.get('key'):
+                raise PermissionError('Ticket does not cover this asset')
+            path = self.path(payload['key'])
+            if operation == 'upload':
+                data = base64.b64decode(body['bytes'], validate=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # Dedicated OS account/root: do not allow other processes to mutate paths.
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
+                    temporary = target.name
+                    target.write(data)
+                try:
+                    os.replace(temporary, path)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+                return {'key': payload['key'], 'size': len(data)}
+            if operation == 'download':
+                if path.stat().st_size > MAX_BODY * 3 // 4:
+                    raise ValueError('Asset exceeds transfer limit')
+                return {'bytes': base64.b64encode(path.read_bytes()).decode()}
+            path.unlink(missing_ok=True)
+            return {'deleted': True}
+        if kind == 'agent' and operation == 'compare':
+            if not self.agent_url.startswith('https://'):
+                raise RuntimeError('Configure an HTTPS agent adapter')
+            # This URL/key belongs to IT. It must implement the documented AI JSON contract.
+            request = Request(self.agent_url, data=json.dumps(body).encode(), method='POST',
+                              headers={'Content-Type': 'application/json',
+                                       'Authorization': 'Bearer ' + self.agent_token,
+                                       'Idempotency-Key': payload['nonce']})
+            class NoRedirect(HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    return None
+            with build_opener(NoRedirect).open(request, timeout=110) as response:
+                result = json.loads(response.read(MAX_BODY + 1))
+            analysis = result.get('analysis')
+            if not isinstance(analysis, dict) or not isinstance(analysis.get('summary'), str):
+                raise ValueError('Agent returned invalid analysis')
+            return {'analysis': analysis}
+        raise PermissionError('Unsupported operation')
+
+
+def make_handler(connector, allowed_origin):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass  # Never log Authorization headers or image bodies.
+
+        def reply(self, status, data):
+            content = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(content)))
+            self.send_header('Access-Control-Allow-Origin', allowed_origin)
+            self.send_header('Vary', 'Origin')
+            self.end_headers()
+            self.wfile.write(content)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header('Access-Control-Allow-Origin', allowed_origin)
+            self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS')
+            self.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+            self.end_headers()
+
+        def do_POST(self):
+            if self.headers.get('Origin') not in (None, allowed_origin):
+                self.reply(403, {'error': 'Origin denied'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= MAX_BODY:
+                    self.reply(413, {'error': 'Body exceeds limit'})
+                    return
+                match = re.fullmatch(r'/v1/(storage|agent)/(health|upload|download|delete|compare)', self.path)
+                if not match:
+                    self.reply(404, {'error': 'Unknown endpoint'})
+                    return
+                header = self.headers.get('Authorization', '')
+                if not header.startswith('Bearer '):
+                    raise PermissionError('Ticket required')
+                body = json.loads(self.rfile.read(length))
+                result = connector.execute(*match.groups(), header[7:], body)
+                self.reply(200, result)
+            except PermissionError:
+                self.reply(403, {'error': 'Connector access denied'})
+            except FileNotFoundError:
+                self.reply(404, {'error': 'Asset not found'})
+            except (ValueError, KeyError, TypeError):
+                self.reply(400, {'error': 'Invalid connector request or result'})
+            except Exception:
+                self.reply(502, {'error': 'Enterprise service unavailable'})
+    return Handler
+
+
+if __name__ == '__main__':
+    connector = Connector(secret=os.environ['TRIMATRIX_CONNECTOR_SECRET'],
+        audience=os.environ['TRIMATRIX_CONNECTOR_URL'], organization=os.environ['TRIMATRIX_ORGANIZATION_ID'],
+        root=os.environ['TRIMATRIX_STORAGE_ROOT'], agent_url=os.environ.get('TRIMATRIX_AGENT_URL', ''),
+        agent_token=os.environ.get('TRIMATRIX_AGENT_TOKEN', ''))
+    ThreadingHTTPServer(('127.0.0.1', int(os.environ.get('PORT', '8090'))),
+        make_handler(connector, os.environ['TRIMATRIX_APP_ORIGIN'])).serve_forever()

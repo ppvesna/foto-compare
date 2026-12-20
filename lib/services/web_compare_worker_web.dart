@@ -16,9 +16,10 @@ Future<Map<String, dynamic>> runWebCompareWorker({
   required String deltaEFormula,
   required bool includeGeometry,
   required bool includeCanonical,
+  bool trimatrixEnabled = false,
   ValueChanged<String>? onProgress,
 }) async {
-  final worker = web.Worker('compare_worker.js'.toJS);
+  final worker = web.Worker('compare_worker.js?v=20261206-2'.toJS);
   final completer = Completer<Map<String, dynamic>>();
 
   void close() => worker.terminate();
@@ -43,6 +44,14 @@ Future<Map<String, dynamic>> runWebCompareWorker({
     if (type != 'compareResult') return;
     if (!completer.isCompleted) {
       completer.complete({
+        'trimatrixEnabled':
+            (data['trimatrixEnabled'] as JSBoolean?)?.toDart ?? false,
+        'labScore': _nullableNumber(data, 'labScore'),
+        for (final name in ['level0', 'level1', 'level2', 'level3'])
+          name: (data[name] as JSArrayBuffer?)?.toDart.asFloat64List().toList(),
+        'shiftDL': _nullableNumber(data, 'shiftDL'),
+        'shiftDA': _nullableNumber(data, 'shiftDA'),
+        'shiftDB': _nullableNumber(data, 'shiftDB'),
         'similarity': _number(data, 'similarity'),
         'diffPixels': _integer(data, 'diffPixels'),
         'totalPixels': _integer(data, 'totalPixels'),
@@ -83,6 +92,7 @@ Future<Map<String, dynamic>> runWebCompareWorker({
   message['type'] = 'compare'.toJS;
   message['reference'] = reference.toJS;
   message['sample'] = sample.toJS;
+  message['trimatrixEnabled'] = trimatrixEnabled.toJS;
   message['pixelStep'] = pixelStep.toJS;
   message['edgeTolerance'] = edgeTolerance.toJS;
   message['deltaEFormula'] = deltaEFormula.toJS;
@@ -101,7 +111,7 @@ Future<Map<String, dynamic>> runWebAlignmentWorker({
   required int maxSourceDim,
   ValueChanged<String>? onProgress,
 }) async {
-  final worker = web.Worker('compare_worker.js'.toJS);
+  final worker = web.Worker('compare_worker.js?v=20261206-2'.toJS);
   final completer = Completer<Map<String, dynamic>>();
 
   void close() => worker.terminate();
@@ -163,7 +173,7 @@ Future<Map<String, dynamic>> runWebPointWorker({
   required double diameterMm,
   required double pixelsPerMm,
 }) async {
-  final worker = web.Worker('compare_worker.js'.toJS);
+  final worker = web.Worker('compare_worker.js?v=20261206-2'.toJS);
   final completer = Completer<Map<String, dynamic>>();
 
   void close() => worker.terminate();
@@ -234,7 +244,7 @@ Future<({Uint8List bytes, int width, int height})> runWebCropWorker({
   required int height,
   ValueChanged<String>? onProgress,
 }) async {
-  final worker = web.Worker('compare_worker.js'.toJS);
+  final worker = web.Worker('compare_worker.js?v=20261206-2'.toJS);
   final completer = Completer<({Uint8List bytes, int width, int height})>();
 
   void close() => worker.terminate();

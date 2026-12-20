@@ -47,3 +47,6 @@ supabase/.temp/
 
 # Local manual-test identities. Never commit real emails or credentials.
 docs/testing/*.local.md
+
+# Local Google Cloud configuration for this installation.
+/docs/setup/google_cloud.local.json

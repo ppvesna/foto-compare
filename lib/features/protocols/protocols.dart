@@ -7,3 +7,5 @@ export 'infrastructure/google_drive_protocol_cloud_repository.dart';
 export 'infrastructure/protocol_preview_service.dart';
 export 'infrastructure/supabase_protocol_cloud_repository.dart';
 export 'testing/mock_protocol_cloud_repository.dart';
+export 'infrastructure/personal_protocol_cache.dart';
+export 'presentation/personal_protocol_library.dart';

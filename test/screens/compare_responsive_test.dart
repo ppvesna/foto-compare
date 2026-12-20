@@ -11,8 +11,270 @@ import 'package:photo_compare/features/references/references.dart';
 import 'package:photo_compare/screens/compare_screen.dart';
 import 'package:photo_compare/widgets/pixel_text.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:photo_compare/capabilities/storage/storage.dart';
 
 void main() {
+  testWidgets('personal Pro retries a cloud sample from its checked cell',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    CheckHistoryService.checks.value = [];
+    CheckHistoryService.lastCheck.value = null;
+    const png =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    final repository = GoogleDriveProtocolCloudRepository(
+        storage: MockCloudStorage(location: AssetStorageLocation.googleDrive),
+        ownerUserId: 'retry-owner');
+    final protocol = CheckProtocol(
+        id: 'retry-check',
+        ownerUserId: 'retry-owner',
+        jobId: 'job-local',
+        referenceId: 'reference',
+        createdAt: DateTime.utc(2026, 12, 19),
+        score: 90,
+        verdict: 'OK',
+        refSize: '1x1',
+        cmpSize: '1x1',
+        labId: '-',
+        labMatch: null,
+        sampleNo: 7,
+        inspectionDecision: 'blocked',
+        stages: const []);
+    await repository.saveProtocol(protocol,
+        referenceImage: base64Decode(png), sampleImage: base64Decode(png));
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: CompareScreen(
+                entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+                organizationAccess: OrganizationAccess.personal(),
+                historyOwnerId: 'retry-owner',
+                protocolCloudRepository: repository))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-mode-comparison')));
+    await tester.pumpAndSettle();
+    final checked =
+        find.byKey(const ValueKey('repeat-sample-local-retry-check'));
+    expect(
+        find.byWidgetPredicate(
+            (widget) => widget is PixelText && widget.text == 'ОБРАЗЕЦ 8'),
+        findsAtLeastNWidgets(1));
+    await tester.ensureVisible(checked);
+    await tester.tap(checked);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Проверить ещё раз'));
+    await tester.pumpAndSettle();
+    expect(find.text('Загрузить эталон'), findsNothing);
+    expect(
+        (await repository.listAccessibleProtocols())
+            .single
+            .protocol
+            .inspectionDecision,
+        'blocked');
+    await tester.tap(find.byKey(const ValueKey('workspace-mode-sample')));
+    await tester.pumpAndSettle();
+    expect(find.text('Загрузить образец'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'new personal Pro check uses a saved reference only by explicit choice',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const png =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    SharedPreferences.setMockInitialValues({
+      'reference_profiles_v2': jsonEncode([
+        {
+          'id': 'old-reference',
+          'label': 'Сохранённый эталон',
+          'bytes': png,
+          'layoutProfile': null,
+          'createdAt': '2026-10-26T10:00:00.000Z',
+        }
+      ]),
+      'reference_profiles_active_id_v2': 'old-reference',
+    });
+    Widget screen() => MaterialApp(
+            home: Scaffold(
+                body: CompareScreen(
+          entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+          organizationAccess: OrganizationAccess.personal(),
+          historyOwnerId: 'pro-author',
+        )));
+    await tester.pumpWidget(screen());
+    await tester.pumpAndSettle();
+    expect(find.text('Загрузить эталон'), findsOneWidget);
+    await tester
+        .tap(find.byKey(const ValueKey('workspace-mode-reference-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Выбрать сохранённый'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Сохранённый эталон'));
+    // Close the sheet before waiting for the real image codec outside fake time.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('ОК'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-mode-reference')));
+    await tester.pumpAndSettle();
+    expect(find.text('Загрузить эталон'), findsNothing);
+    expect((await ReferenceStorage.loadProfiles()).single.id, 'old-reference');
+    // Returning for a new check must not silently reuse the explicit old choice.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(screen());
+    await tester.pumpAndSettle();
+    expect(find.text('Загрузить эталон'), findsOneWidget);
+    expect((await ReferenceStorage.loadProfiles()).single.id, 'old-reference');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('personal Pro author decides a sample and persists each change',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    CheckHistoryService.checks.value = const [];
+    CheckHistoryService.lastCheck.value = null;
+    addTearDown(() {
+      CheckHistoryService.checks.value = const [];
+      CheckHistoryService.lastCheck.value = null;
+    });
+    final protocol = CheckProtocol(
+      id: 'personal-check',
+      ownerUserId: 'pro-author',
+      jobId: 'personal-job',
+      createdAt: DateTime.utc(2026, 12, 19),
+      score: 96,
+      verdict: 'Проходит',
+      refSize: '10x10',
+      cmpSize: '10x10',
+      labId: '-',
+      labMatch: null,
+      stages: const [],
+    );
+    await CheckHistoryService.saveLast(protocol);
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: CompareScreen(
+      entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+      organizationAccess: OrganizationAccess.personal(),
+      historyOwnerId: 'pro-author',
+      initialJob: const ProductionJobContext(
+          jobId: 'personal-job',
+          jobNumber: '',
+          customerName: '',
+          customerConfirmed: false),
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-mode-comparison')));
+    await tester.pumpAndSettle();
+    final badge =
+        find.byKey(const ValueKey('sample-decision-local-personal-check'));
+    await tester.ensureVisible(badge);
+    await tester.tap(badge);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Допустить'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    expect(
+        CheckHistoryService.checks.value.single.inspectionDecision, 'pending');
+    await tester.tap(badge);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Допустить'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Допустить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Допущен'), findsOneWidget);
+    await tester.ensureVisible(badge);
+    await tester.tap(badge);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, 'Неверный цвет');
+    await tester.tap(find.widgetWithText(FilledButton, 'Заблокировать'));
+    await tester.pumpAndSettle();
+    expect(find.text('Заблокирован'), findsOneWidget);
+    CheckHistoryService.checks.value = const [];
+    CheckHistoryService.lastCheck.value = null;
+    await CheckHistoryService.load();
+    expect(
+        CheckHistoryService.checks.value.single.inspectionDecision, 'blocked');
+    expect(CheckHistoryService.checks.value.single.inspectionDecisionNote,
+        'Неверный цвет');
+    expect(CheckHistoryService.checks.value.single.inspectionDecisionAt,
+        isNotNull);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(badge);
+    await tester.tap(badge);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Допустить'));
+    await tester.pumpAndSettle();
+    expect(
+        CheckHistoryService.checks.value.single.inspectionDecision, 'approved');
+    expect(CheckHistoryService.checks.value.single.inspectionDecisionNote,
+        isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final personal in [true, false]) {
+    testWidgets(
+        'free or corporate personal-role cannot decide local samples $personal',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1440, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      SharedPreferences.setMockInitialValues({});
+      CheckHistoryService.checks.value = const [];
+      CheckHistoryService.lastCheck.value = null;
+      addTearDown(() {
+        CheckHistoryService.checks.value = const [];
+        CheckHistoryService.lastCheck.value = null;
+      });
+      await CheckHistoryService.saveLast(CheckProtocol(
+        id: 'restricted',
+        ownerUserId: 'author',
+        organizationId: personal ? '' : 'org',
+        jobId: 'job',
+        createdAt: DateTime.utc(2026, 12, 19),
+        score: 90,
+        verdict: 'Проходит',
+        refSize: '1x1',
+        cmpSize: '1x1',
+        labId: '-',
+        labMatch: null,
+        stages: const [],
+      ));
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: CompareScreen(
+        entitlements: EntitlementSnapshot.forPlan(
+            personal ? PlanTier.free : PlanTier.pro),
+        organizationAccess: personal
+            ? OrganizationAccess.personal()
+            : OrganizationAccess.forRole(
+                organizationId: 'org',
+                organizationName: 'Enterprise',
+                role: OrganizationRole.personal),
+        historyOwnerId: 'author',
+        initialJob: const ProductionJobContext(
+            jobId: 'job',
+            jobNumber: '',
+            customerName: '',
+            customerConfirmed: false),
+      ))));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('workspace-mode-comparison')));
+      await tester.pumpAndSettle();
+      expect(find.text('Без решения'), findsOneWidget);
+      expect(find.byKey(const ValueKey('sample-decision-local-restricted')),
+          findsNothing);
+    });
+  }
+
   testWidgets('comparison workflow fits a short desktop viewport',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1100, 430));

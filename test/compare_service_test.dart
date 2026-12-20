@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:photo_compare/services/compare_service.dart';
+import 'package:photo_compare/services/compare_settings_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -10,6 +11,31 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  test('full mode finds a one-pixel defect missed by fast mode', () async {
+    SharedPreferences.setMockInitialValues({'compare.deltaEdgeTolerancePx': 0});
+    final reference = img.Image(width: 16, height: 16, numChannels: 4);
+    img.fill(reference, color: img.ColorRgba8(128, 128, 128, 255));
+    final sample = img.Image.from(reference);
+    sample.setPixelRgba(1, 1, 250, 20, 20, 255);
+    final refBytes = Uint8List.fromList(img.encodePng(reference));
+    final cmpBytes = Uint8List.fromList(img.encodePng(sample));
+    final fullSettings = await CompareSettingsService.load();
+    final full = await CompareService.compare(refBytes, cmpBytes,
+        pixelStep: fullSettings.pixelStepFor(fullComparisonAllowed: true),
+        includeGeometry: false,
+        includeCanonical: false);
+    await CompareSettingsService.save(
+        fullSettings.copyWith(fastComparisonEnabled: true));
+    final fastSettings = await CompareSettingsService.load();
+    final fast = await CompareService.compare(refBytes, cmpBytes,
+        pixelStep: fastSettings.pixelStepFor(fullComparisonAllowed: true),
+        includeGeometry: false,
+        includeCanonical: false);
+    expect(full.diffPixels, 1);
+    expect(fast.diffPixels, 0);
+    expect(full.totalPixels, fast.totalPixels);
   });
 
   test('preliminary Delta E samples level 2 and exact keeps native map',

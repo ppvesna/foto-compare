@@ -49,7 +49,7 @@ class StorageSettingsService {
       return;
     }
     final prefs = await SharedPreferences.getInstance();
-    await Future.wait([
+    final saved = await Future.wait([
       prefs.setString(
         _key(scope, _locationKey),
         normalized.primaryLocation.name,
@@ -67,6 +67,9 @@ class StorageSettingsService {
         normalized.syncOriginals,
       ),
     ]);
+    if (saved.any((success) => !success)) {
+      throw StateError('Не удалось сохранить настройки хранения.');
+    }
     notifier.value = normalized;
   }
 

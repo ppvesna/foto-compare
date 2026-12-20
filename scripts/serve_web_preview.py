@@ -23,7 +23,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=57469)
+    parser.add_argument('--port', type=int, default=63921)
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent / 'build' / 'web'
     if not (root / 'index.html').is_file():

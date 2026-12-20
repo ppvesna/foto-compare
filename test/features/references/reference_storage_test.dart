@@ -53,6 +53,21 @@ void main() {
     expect(references.single.bytes, [4, 5, 6]);
   });
 
+  test('cloud cleanup keeps references assigned to organization jobs',
+      () async {
+    await ReferenceStorage.saveProfile(
+        id: 'bound', bytes: Uint8List.fromList([1]), label: 'Assigned');
+    await ReferenceStorage.saveProfile(
+        id: 'personal', bytes: Uint8List.fromList([2]), label: 'Personal');
+    await ReferenceStorage.bindToJob(
+        jobId: 'organization-job', referenceId: 'bound');
+    await ReferenceStorage.releaseUnboundCopy('bound');
+    await ReferenceStorage.releaseUnboundCopy('personal');
+    expect((await ReferenceStorage.loadProfiles()).single.id, 'bound');
+    expect(
+        (await ReferenceStorage.loadForJob('organization-job'))?.id, 'bound');
+  });
+
   test('keeps a separate saved reference binding for each job', () async {
     await ReferenceStorage.saveProfile(
       id: 'reference-1',

@@ -1,7 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'reference_preferences_native.dart'
+    if (dart.library.js_interop) 'reference_preferences_web.dart'
+    as persistence;
 
 import '../domain/layout_profile.dart';
 import '../domain/saved_reference.dart';
@@ -15,8 +17,7 @@ class ReferenceStorage {
       ValueNotifier<List<SavedReferenceProfile>>(const []);
 
   static Future<List<SavedReferenceProfile>> loadProfiles() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_profilesKey);
+    final raw = await persistence.readReferenceValue(_profilesKey);
     if (raw == null || raw.isEmpty) {
       profiles.value = const [];
       return const [];
@@ -54,7 +55,6 @@ class ReferenceStorage {
     LayoutProfile? layoutProfile,
     String? id,
   }) async {
-    final prefs = await SharedPreferences.getInstance();
     final all = await loadProfiles();
     final resolvedId = id ??
         layoutProfile?.id ??
@@ -67,23 +67,22 @@ class ReferenceStorage {
       createdAt: DateTime.now(),
     );
     final next = [item, ...all.where((p) => p.id != resolvedId)];
-    await prefs.setString(
-        _profilesKey, jsonEncode(next.map((p) => p.toJson()).toList()));
-    await prefs.setString(_activeIdKey, item.id);
+    await persistence.writeReferenceValues({
+      _profilesKey: jsonEncode(next.map((p) => p.toJson()).toList()),
+      _activeIdKey: item.id,
+    });
     profiles.value = next;
     return item;
   }
 
   static Future<void> setActive(String id) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_activeIdKey, id);
+    await persistence.writeReferenceValues({_activeIdKey: id});
   }
 
   static Future<SavedReferenceProfile?> loadActiveProfile() async {
-    final prefs = await SharedPreferences.getInstance();
     final all = await loadProfiles();
     if (all.isEmpty) return null;
-    final id = prefs.getString(_activeIdKey);
+    final id = await persistence.readReferenceValue(_activeIdKey);
     return all.firstWhere(
       (p) => p.id == id,
       orElse: () => all.first,
@@ -93,8 +92,8 @@ class ReferenceStorage {
   static Future<SavedReferenceProfile?> loadForJob(String jobId) async {
     final cleanJobId = jobId.trim();
     if (cleanJobId.isEmpty) return null;
-    final prefs = await SharedPreferences.getInstance();
-    final bindings = _decodeJobBindings(prefs.getString(_jobBindingsKey));
+    final bindings = _decodeJobBindings(
+        await persistence.readReferenceValue(_jobBindingsKey));
     final referenceId = bindings[cleanJobId];
     if (referenceId == null || referenceId.isEmpty) return null;
     final all = await loadProfiles();
@@ -111,10 +110,11 @@ class ReferenceStorage {
     final cleanJobId = jobId.trim();
     final cleanReferenceId = referenceId.trim();
     if (cleanJobId.isEmpty || cleanReferenceId.isEmpty) return;
-    final prefs = await SharedPreferences.getInstance();
-    final bindings = _decodeJobBindings(prefs.getString(_jobBindingsKey));
+    final bindings = _decodeJobBindings(
+        await persistence.readReferenceValue(_jobBindingsKey));
     bindings[cleanJobId] = cleanReferenceId;
-    await prefs.setString(_jobBindingsKey, jsonEncode(bindings));
+    await persistence
+        .writeReferenceValues({_jobBindingsKey: jsonEncode(bindings)});
   }
 
   static Future<Uint8List?> load() async => (await loadActiveProfile())?.bytes;
@@ -126,30 +126,30 @@ class ReferenceStorage {
       (await loadActiveProfile())?.layoutProfile;
 
   static Future<void> delete(String id) async {
-    final prefs = await SharedPreferences.getInstance();
     final next = (await loadProfiles()).where((p) => p.id != id).toList();
-    await prefs.setString(
-        _profilesKey, jsonEncode(next.map((p) => p.toJson()).toList()));
-    final activeId = prefs.getString(_activeIdKey);
-    if (activeId == id) {
-      if (next.isEmpty) {
-        await prefs.remove(_activeIdKey);
-      } else {
-        await prefs.setString(_activeIdKey, next.first.id);
-      }
-    }
-    final bindings = _decodeJobBindings(prefs.getString(_jobBindingsKey));
+    final activeId = await persistence.readReferenceValue(_activeIdKey);
+    final bindings = _decodeJobBindings(
+        await persistence.readReferenceValue(_jobBindingsKey));
     bindings.removeWhere((_, referenceId) => referenceId == id);
-    await prefs.setString(_jobBindingsKey, jsonEncode(bindings));
+    await persistence.writeReferenceValues({
+      _profilesKey: jsonEncode(next.map((p) => p.toJson()).toList()),
+      if (activeId == id) _activeIdKey: next.isEmpty ? null : next.first.id,
+      _jobBindingsKey: jsonEncode(bindings),
+    });
     profiles.value = next;
   }
 
   static Future<void> clear() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_profilesKey);
-    await prefs.remove(_activeIdKey);
-    await prefs.remove(_jobBindingsKey);
+    await persistence.writeReferenceValues(
+        {_profilesKey: null, _activeIdKey: null, _jobBindingsKey: null});
     profiles.value = const [];
+  }
+
+  static Future<void> releaseUnboundCopy(String id) async {
+    final bindings = _decodeJobBindings(
+        await persistence.readReferenceValue(_jobBindingsKey));
+    if (bindings.containsValue(id)) return;
+    await delete(id);
   }
 
   static Future<bool> exists() async => (await loadProfiles()).isNotEmpty;

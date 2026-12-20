@@ -20,7 +20,8 @@ self.onmessage = async (event) => {
       return;
     }
     if (task.type === 'compare') {
-      await compareImages(task);
+      if (task.trimatrixEnabled) await compareTrimatrixImages(task);
+      else await compareImages(task);
     }
   } catch (error) {
     self.postMessage({
@@ -1128,4 +1129,86 @@ async function canvasToPng(canvas) {
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+// Legacy Trimatrix path is separate from pixel comparison: no luminance
+// normalization, residual-shift correction or edge tolerance changes its zones.
+async function compareTrimatrixImages(task) {
+  importScripts('trimatrix_algorithm.js?v=20261206-1');
+  const width = Math.ceil((task.widthMm || 100) * 14 / 27) * 27;
+  const height = Math.ceil((task.heightMm || 100) * 14 / 27) * 27;
+  async function canonical(bytes) {
+    const bitmap = await decodeBitmap(bytes);
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, width, height);
+    const scale = Math.min(width / bitmap.width, height / bitmap.height);
+    const w = Math.round(bitmap.width * scale), h = Math.round(bitmap.height * scale);
+    ctx.drawImage(bitmap, Math.floor((width - w) / 2), Math.floor((height - h) / 2), w, h);
+    bitmap.close();
+    const image = ctx.getImageData(0, 0, width, height);
+    const lab = new Uint8Array(width * height * 3), gray = new Uint8Array(width * height);
+    for (let i = 0; i < gray.length; i++) {
+      const p = i * 4, rgb = image.data;
+      const value = rgbToLab(rgb[p], rgb[p + 1], rgb[p + 2]);
+      lab[i * 3] = clamp(Math.round(value.l * 255 / 100), 0, 255);
+      lab[i * 3 + 1] = clamp(Math.round(value.a + 128), 0, 255);
+      lab[i * 3 + 2] = clamp(Math.round(value.b + 128), 0, 255);
+      gray[i] = Math.round(lumaRgb(rgb[p], rgb[p + 1], rgb[p + 2]));
+    }
+    return { canvas, image, lab, gray };
+  }
+  progress('Триматрикс: подготавливаю эталон…');
+  const ref = await canonical(task.reference);
+  progress('Триматрикс: подготавливаю образец…');
+  const cmp = await canonical(task.sample);
+  const zones = TrimatrixAlgorithm.compare(ref.lab, cmp.lab, ref.gray, cmp.gray, width, height,
+    row => { if (row % 3 === 0) progress(`Триматрикс: зоны ${row}/27…`); });
+  let geometry = null, shift = { x: 0, y: 0 };
+  if (task.includeGeometry) {
+    progress('Триматрикс: строю ЧБ геометрию…');
+    const re = buildEdges(ref.image.data, width, height), ce = buildEdges(cmp.image.data, width, height);
+    shift = estimateResidualShift(re.luma, ce.luma, ref.image.data, cmp.image.data, width, height);
+    geometry = await compareGeometry(re.mask, ce.mask, width, height, shift);
+  }
+  const map = new ImageData(width, height), cellArea = width / 27 * height / 27;
+  let totalDelta = 0, maxDelta = 0, diffZones = 0, strongZones = 0;
+  for (let i = 0; i < 729; i++) {
+    const d = zones.level3[i]; totalDelta += d; maxDelta = Math.max(maxDelta, d);
+    if (d >= 3) diffZones++;
+    if (d >= 6) strongZones++;
+    let r, g, b = 30, a;
+    if (d < 3) { r = 30; g = 200; a = clamp(Math.trunc(d / 3 * 100), 20, 100); }
+    else if (d < 6) { const t = (d - 3) / 3; r = Math.trunc(30 + 225 * t); g = Math.trunc(200 - 50 * t); a = Math.trunc(100 + 120 * t); }
+    else { r = 220; g = 20; b = 20; a = 220; }
+    const x0 = i % 27 * width / 27, y0 = Math.floor(i / 27) * height / 27;
+    for (let y = y0; y < y0 + height / 27; y++) for (let x = x0; x < x0 + width / 27; x++) {
+      const p = (y * width + x) * 4;
+      map.data[p] = r; map.data[p + 1] = g; map.data[p + 2] = b; map.data[p + 3] = a;
+    }
+  }
+  progress('Триматрикс: сохраняю результат…');
+  const diffPng = await imageDataToPng(map);
+  const geometryPng = geometry ? await imageDataToPng(geometry.map) : null;
+  const refCanonical = task.includeCanonical ? await canvasToPng(ref.canvas) : null;
+  const cmpCanonical = task.includeCanonical ? await canvasToPng(cmp.canvas) : null;
+  const result = { type: 'compareResult', trimatrixEnabled: true, similarity: zones.score,
+    labScore: zones.score, level0: zones.level0.buffer, level1: zones.level1.buffer,
+    level2: zones.level2.buffer, level3: zones.level3.buffer,
+    shiftDL: zones.shiftDL, shiftDA: zones.shiftDA, shiftDB: zones.shiftDB,
+    diffPixels: Math.round(diffZones * cellArea), totalPixels: width * height,
+    refWidth: width, refHeight: height, sampleWidth: width, sampleHeight: height,
+    meanDeltaE: totalDelta / 729, maxDeltaE: maxDelta, defectZoneCount: strongZones,
+    defectAreaPercent: diffZones / 729 * 100, diffPng, geometryPng, refCanonical, cmpCanonical,
+    geometryScore: geometry ? geometry.score : null, geometryShiftPx: Math.hypot(shift.x, shift.y),
+    geometryMissingPercent: geometry ? geometry.missingPercent : null,
+    geometryExtraPercent: geometry ? geometry.extraPercent : null,
+    geometryOverlapPixels: geometry ? geometry.overlap : null,
+    geometryMissingPixels: geometry ? geometry.missing : null,
+    geometryExtraPixels: geometry ? geometry.extra : null };
+  const transfers = [diffPng, result.level0, result.level1, result.level2, result.level3];
+  if (geometryPng) transfers.push(geometryPng);
+  if (refCanonical) transfers.push(refCanonical);
+  if (cmpCanonical) transfers.push(cmpCanonical);
+  self.postMessage(result, transfers);
 }

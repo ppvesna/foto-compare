@@ -45,6 +45,7 @@ class SupabaseProtocolCloudRepository
         ),
       );
       previewObjectPath = asset.storageKey;
+      previewAssetId = asset.id;
     }
 
     String? referenceAssetId;
@@ -63,6 +64,7 @@ class SupabaseProtocolCloudRepository
         ),
       );
       referenceObjectPath = asset.storageKey;
+      referenceAssetId = asset.id;
     }
 
     String? sampleAssetId;
@@ -80,6 +82,7 @@ class SupabaseProtocolCloudRepository
         ),
       );
       sampleObjectPath = asset.storageKey;
+      sampleAssetId = asset.id;
     }
 
     await client.from('cloud_check_protocols').upsert(

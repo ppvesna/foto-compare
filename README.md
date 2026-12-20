@@ -287,27 +287,26 @@ lib/
 
 ```bash
 flutter pub get
-flutter run -d chrome --web-port 8091
+flutter run -d chrome --web-port=63921 \
+  --dart-define-from-file=docs/setup/google_cloud.local.json
 ```
 
-Для подключения личного Google Drive сборке нужен публичный OAuth Client ID
-веб-приложения и разрешённый JavaScript origin для текущего адреса приложения:
-
-```bash
-flutter run -d chrome --web-port 8091 \
-  --dart-define=GOOGLE_OAUTH_CLIENT_ID=example.apps.googleusercontent.com
-```
+В VS Code выбрать «Trimatrix (Chrome + Google Drive)» и нажать F5. Конфигурация
+в `.vscode/launch.json` сама передаёт Google-параметры и постоянный порт 63921.
+Подготовка проверяет локальную конфигурацию и освобождает порт, только если его
+занимает `serve_web_preview.py` из этого проекта. Другие процессы не останавливаются.
+Локальный файл настроек создаётся один раз по [инструкции Google Drive](docs/setup/GOOGLE_DRIVE.md)
+и исключён из Git. Есть задача VS Code «Trimatrix: build web with Google Drive».
 
 Client ID не является секретом; client secret в Flutter не добавляется. Для
 production в Google Cloud нужно отдельно разрешить production-origin. Сервер
 организации будет подключаться только через защищённый Trimatrix Connector:
 пароль или ключ сервера в браузере не сохраняется.
 
-Если порт занят, остановить прежний процесс или выбрать другой порт:
-
-```bash
-flutter run -d chrome --web-port 8092
-```
+Для Google сейчас разрешён origin `http://localhost:63921`. Произвольный порт
+не подойдёт: для другого адреса сначала нужно добавить его в Google OAuth origins
+и ограничения Browser API key. Если порт занят другой отладочной сессией, сначала
+остановить её. Перезапуск VS Code не меняет конфигурацию запуска.
 
 После изменения обычного Dart UI можно нажать `r` в терминале Flutter. После
 изменения `web/compare_worker.js` нужен полный перезапуск и обновление браузера.

@@ -1,6 +1,6 @@
 # Карта документации
 
-Дата актуализации: 2026-10-03
+Дата актуализации: 2026-12-07
 
 ## Читать при начале работы
 
@@ -17,6 +17,10 @@
 
 ## Активная работа
 
+- [`product/PLANS.md`](product/PLANS.md) — согласованная схема «Старт / Pro / Enterprise», группа Pro и учёт AI-запросов.
+- [`product/STORAGE.md`](product/STORAGE.md) — личный облачный архив, временные локальные копии, ZIP, архивирование и повторные проверки Pro.
+- [`REVIEW_HANDOFF.md`](REVIEW_HANDOFF.md) — точка входа для ревью ДОТ: состав сохранения, приоритеты, проверки и живые ограничения.
+
 - [`../PLAN_NEXT_STAGE.md`](../PLAN_NEXT_STAGE.md) — ближайший законченный этап.
 - [`testing/Chat_Roles_Test_Matrix.local.md`](testing/Chat_Roles_Test_Matrix.local.md)
   — локальная матрица ручного теста. Файл исключён из Git и не должен содержать
@@ -24,9 +28,15 @@
 - [`../supabase/manual_tests/README.md`](../supabase/manual_tests/README.md) —
   входная точка серверных smoke-тестов и ссылки на подробные сценарии.
 
+## Подключения
+
+- [`setup/GOOGLE_DRIVE.md`](setup/GOOGLE_DRIVE.md) — подготовка OAuth и личный архив автора.
+- [`setup/ENTERPRISE_CONNECTOR.md`](setup/ENTERPRISE_CONNECTOR.md) — собственный сервер и агент предприятия, установка и проверка связи.
+
 ## Справочные документы
 
 - [`../algorithm.md`](../algorithm.md) — текущий алгоритм обработки.
+- [`algorithms/LEGACY_ZONE_ALGORITHM.md`](algorithms/LEGACY_ZONE_ALGORITHM.md) — сохранённая зонная схема, исходники, формулы и вопросы перед будущим включением.
 - [`../opencv_android/SETUP.md`](../opencv_android/SETUP.md) — состояние и
   проверка Android/OpenCV.
 - [`../ACTIONS_LOG.md`](../ACTIONS_LOG.md) — краткие технические вехи.

@@ -5,6 +5,8 @@ import 'package:image/image.dart' as img;
 
 import '../features/color_analysis/color_analysis.dart';
 import 'compare_settings_service.dart';
+import 'opencv_service.dart';
+import '../config/app_config.dart';
 import 'web_compare_worker_stub.dart'
     if (dart.library.html) 'web_compare_worker_web.dart' as web_worker;
 
@@ -16,8 +18,13 @@ class CompareService {
     int pixelStep = 1,
     bool includeGeometry = true,
     bool includeCanonical = true,
+    bool trimatrixEnabled = false,
     ColorMeasurementSettings? measurementSettings,
   }) async {
+    if (trimatrixEnabled && !kIsWeb) {
+      return _compareNativeTrimatrix(ref, cmp,
+          includeGeometry: includeGeometry, onProgress: onProgress);
+    }
     final settings = await CompareSettingsService.load();
     final measurement =
         measurementSettings ?? await ColorMeasurementSettingsService.load();
@@ -29,6 +36,7 @@ class CompareService {
             reference: ref,
             sample: cmp,
             pixelStep: normalizedPixelStep,
+            trimatrixEnabled: trimatrixEnabled,
             edgeTolerance: settings.deltaEdgeTolerancePx,
             deltaEFormula: measurement.deltaEFormula.name,
             includeGeometry: includeGeometry,
@@ -42,6 +50,9 @@ class CompareService {
           );
           rethrow;
         }
+      }
+      if (trimatrixEnabled) {
+        throw UnsupportedError('Для Триматрикс необходим Web Worker');
       }
       return _runYielding(
         [
@@ -68,6 +79,60 @@ class CompareService {
   }
 }
 
+Future<CompareResult> _compareNativeTrimatrix(Uint8List ref, Uint8List cmp,
+    {required bool includeGeometry, ValueChanged<String>? onProgress}) async {
+  onProgress?.call('Триматрикс: рассчитываю зонную пирамиду…');
+  final lab = await OpenCvService.compareImages(ref, cmp);
+  if (lab == null) {
+    throw UnsupportedError('Триматрикс недоступен на этой платформе');
+  }
+  final width = (AppConfig.printWidthMm * 14 / 27).ceil() * 27;
+  final height = (AppConfig.printHeightMm * 14 / 27).ceil() * 27;
+  final geometry = includeGeometry && lab.cmpCanonical != null
+      ? await compute(
+          _nativeTrimatrixGeometry, [lab.refCanonical, lab.cmpCanonical!])
+      : null;
+  final values = lab.level3;
+  final diffZones = values.where((v) => v >= 3).length;
+  return CompareResult(
+    isTrimatrix: true,
+    similarity: lab.score,
+    labScore: lab.score,
+    labLevel0: lab.level0,
+    labLevel1: lab.level1,
+    labLevel2: lab.level2,
+    labLevel3: lab.level3,
+    shiftDL: lab.shiftDL,
+    shiftDA: lab.shiftDA,
+    shiftDB: lab.shiftDB,
+    meanDeltaE:
+        values.isEmpty ? 0 : values.reduce((a, b) => a + b) / values.length,
+    maxDeltaE: values.isEmpty ? 0 : values.reduce(math.max),
+    defectZoneCount: values.where((v) => v >= 6).length,
+    defectAreaPercent: diffZones / 729 * 100,
+    diffPixels: (diffZones * width / 27 * height / 27).round(),
+    totalPixels: width * height,
+    refSize: '$width×$height',
+    cmpSize: '$width×$height',
+    diffL3: lab.diffL3,
+    refCanonical: lab.refCanonical,
+    cmpCanonical: lab.cmpCanonical,
+    geometryScore: geometry?.score,
+    geometryShiftPx: geometry?.shiftPx,
+    geometryMissingPercent: geometry?.missingPercent,
+    geometryExtraPercent: geometry?.extraPercent,
+    geometryOverlapPixels: geometry?.overlapPixels,
+    geometryMissingPixels: geometry?.missingPixels,
+    geometryExtraPixels: geometry?.extraPixels,
+    geometryDiff: geometry?.diffPng,
+    geometryRefCanonical: lab.refCanonical,
+    geometryCmpCanonical: lab.cmpCanonical,
+  );
+}
+
+GeometryCompareData _nativeTrimatrixGeometry(List<Uint8List> images) =>
+    _compareGeometry(img.decodeImage(images[0])!, img.decodeImage(images[1])!);
+
 CompareResult _resultFromWebWorker(Map<String, dynamic> raw) {
   final refWidth = raw['refWidth'] as int;
   final refHeight = raw['refHeight'] as int;
@@ -76,6 +141,15 @@ CompareResult _resultFromWebWorker(Map<String, dynamic> raw) {
   final refCanonical = raw['refCanonical'] as Uint8List?;
   final cmpCanonical = raw['cmpCanonical'] as Uint8List?;
   return CompareResult(
+    isTrimatrix: raw['trimatrixEnabled'] == true,
+    labScore: raw['labScore'] as double?,
+    labLevel0: raw['level0'] as List<double>?,
+    labLevel1: raw['level1'] as List<double>?,
+    labLevel2: raw['level2'] as List<double>?,
+    labLevel3: raw['level3'] as List<double>?,
+    shiftDL: raw['shiftDL'] as double?,
+    shiftDA: raw['shiftDA'] as double?,
+    shiftDB: raw['shiftDB'] as double?,
     similarity: raw['similarity'] as double,
     diffPixels: raw['diffPixels'] as int,
     totalPixels: raw['totalPixels'] as int,
@@ -930,6 +1004,7 @@ T _enumByName<T extends Enum>(List<T> values, String? name, T fallback) {
 }
 
 class CompareResult {
+  final bool isTrimatrix;
   final double similarity;
   final double? ssim;
   final double? labScore;
@@ -963,6 +1038,7 @@ class CompareResult {
   final Uint8List? geometryCmpCanonical;
 
   const CompareResult({
+    this.isTrimatrix = false,
     required this.similarity,
     this.ssim,
     this.labScore,

@@ -76,6 +76,7 @@ void main() {
     final protocol = CheckProtocol(
       id: 'decision',
       cameraProfileId: 'camera-3',
+      comparisonAlgorithm: 'trimatrix',
       cameraProfileName: 'Рабочее место Пети',
       createdAt: DateTime.utc(2026, 11, 2, 11, 40),
       score: 82,
@@ -92,6 +93,7 @@ void main() {
 
     final restored = CheckProtocol.fromJson(protocol.toJson());
 
+    expect(restored.comparisonAlgorithm, 'trimatrix');
     expect(restored.cameraProfileId, 'camera-3');
     expect(restored.cameraProfileName, 'Рабочее место Пети');
     final legacy = protocol.toJson()

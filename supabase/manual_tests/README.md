@@ -13,6 +13,25 @@ production-ready until that plan and publication/revocation checks pass.
 job-scoped cloud protocol. It performs one increment, repeats the same protocol ID to
 verify idempotency, and rolls the whole transaction back.
 
+## Pro and Enterprise connectors (2026-12-07)
+
+- `pro_equal_groups_smoke.sql` — migration 049, equal Pro membership, own plan,
+  removed-creator access, Enterprise organization creation boundary.
+- `enterprise_connections_smoke.sql` — migration 050, Vault isolation, health
+  signatures, role/job scope, disabled writes and per-author file ownership.
+
+Both scripts create synthetic users inside a transaction and finish with
+ROLLBACK. Run against the matching applied migration as a database administrator;
+never remove the transaction boundaries or substitute real credentials.
+
+- `personal_entitlement_smoke.sql` — migration 051, personal Pro independent of
+  assignment-table visibility, overrides, corporate-plan isolation and authentication.
+  Uses synthetic users and ROLLBACK as above.
+
+- `pro_file_recipients_smoke.sql` — migrations 052–053, explicit opt-in cloud
+  sharing contact, no disclosure of private Auth email, current-group membership
+  and removed-member/anonymous isolation. Synthetic users and ROLLBACK.
+
 ## Preparation
 
 1. Create a dedicated user in Supabase Authentication or register it through Trimatrix.

@@ -99,6 +99,7 @@ class CloudAssetUpload {
   final Uint8List bytes;
   final String? checksum;
   final CloudAssetScope scope;
+  final List<CloudAssetFolder> folders;
 
   const CloudAssetUpload({
     required this.id,
@@ -106,8 +107,15 @@ class CloudAssetUpload {
     required this.mimeType,
     required this.bytes,
     this.scope = const CloudAssetScope.personal(),
+    this.folders = const [],
     this.checksum,
   });
+}
+
+class CloudAssetFolder {
+  final String id;
+  final String name;
+  const CloudAssetFolder(this.id, this.name);
 }
 
 abstract interface class CloudStorage {

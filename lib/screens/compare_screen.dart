@@ -20,6 +20,7 @@ import '../widgets/workspace_photo_background.dart';
 import '../widgets/xp_widgets.dart';
 import '../widgets/pixel_text.dart';
 import '../services/compare_service.dart';
+import '../services/compare_settings_service.dart';
 import '../features/references/references.dart';
 import '../services/homography_dart.dart' show canonicalDim;
 import '../services/opencv_service.dart';
@@ -83,6 +84,9 @@ class CompareScreen extends StatefulWidget {
   final bool canOpenChat;
   final bool showStoredHistory;
   final String historyOwnerId;
+  final String executorName;
+  final CheckProtocol? personalRetry;
+  final Future<void> Function()? onOpenPersonalChecks;
   // App navigation lives in MainShell; the restricted role view uses this to
   // send customer representatives back to their job chat.
   final ValueChanged<int>? onNavigate;
@@ -105,6 +109,9 @@ class CompareScreen extends StatefulWidget {
     this.backTooltip = 'Вернуться к работам',
     this.canOpenChat = true,
     this.showStoredHistory = true,
+    this.executorName = '',
+    this.personalRetry,
+    this.onOpenPersonalChecks,
     this.historyOwnerId = 'guest',
     this.onNavigate,
   });
@@ -264,6 +271,9 @@ class _CompareScreenState extends State<CompareScreen> {
   int? _activeProtocolSampleNo;
   CheckProtocol? _currentProtocol;
   Future<void> _cloudProtocolSyncQueue = Future<void>.value();
+  List<CheckProtocol> _personalCloudProtocols = [];
+  List<CheckProtocol> _personalPendingProtocols = [];
+  final Map<String, String> _cloudSaveState = {};
   _SampleLedgerEntry? _repeatSample;
   bool get _isRepeatingSample => _repeatSample != null;
   String? _expandedSampleKey;
@@ -325,7 +335,7 @@ class _CompareScreenState extends State<CompareScreen> {
     super.initState();
     _applyInitialJob(widget.initialJob);
     _referenceRestorePending = widget.initialJob != null;
-    _loadSavedReference();
+    _initializePersonalReferences();
     _loadCalibrationSettings();
     _loadColorMeasurementSettings();
     _loadCameraCaptureSettings();
@@ -339,9 +349,76 @@ class _CompareScreenState extends State<CompareScreen> {
     HardwareKeyboard.instance.addHandler(_handleCtrlKey);
   }
 
+  Future<void> _initializePersonalReferences() async {
+    await _loadSavedReference();
+    await _loadPersonalCloudProtocols();
+    final retry = widget.personalRetry;
+    if (mounted &&
+        retry != null &&
+        retry.ownerUserId == widget.historyOwnerId &&
+        retry.organizationId.isEmpty) {
+      await _prepareSampleRetry((
+        sampleNo: retry.sampleNo,
+        key: 'local-${retry.id}',
+        protocol: retry,
+        attempts: const []
+      ));
+    }
+  }
+
+  Future<void> _loadPersonalCloudProtocols() async {
+    if (widget.organizationAccess.organizationId == null) {
+      final local =
+          CheckHistoryService.forScope(ownerUserId: widget.historyOwnerId);
+      final pending = <CheckProtocol>[];
+      for (final p
+          in local.where((p) => p.localSummary && p.cloudLocation.isEmpty)) {
+        try {
+          pending.add(await PersonalProtocolCache.hydrate(p));
+        } catch (_) {/* Keep the index even if local storage is unavailable. */}
+      }
+      if (mounted) setState(() => _personalPendingProtocols = pending);
+    }
+    final repository = widget.protocolCloudRepository;
+    if (widget.organizationAccess.organizationId != null ||
+        repository is! PersonalProtocolArchive) {
+      return;
+    }
+    try {
+      final records = await repository!.listAccessibleProtocols(limit: 1000000);
+      if (!mounted) return;
+      setState(() {
+        _personalCloudProtocols = records
+            .where((r) =>
+                r.protocol.ownerUserId == widget.historyOwnerId &&
+                r.protocol.organizationId.isEmpty)
+            .map((r) => r.protocol)
+            .toList();
+        final current = _currentProtocol;
+        final remote = _personalCloudProtocols
+            .where((p) => p.id == current?.id)
+            .firstOrNull;
+        if (current != null && remote != null) {
+          _currentProtocol = CheckProtocol.fromJson(
+              {...current.toJson(), 'archived': remote.archived});
+        }
+        if (_activeProtocolId == null &&
+            _repeatSample == null &&
+            _result == null) {
+          _sampleNo = _nextSampleNumberFor(minValue: _sampleNo);
+        }
+      });
+    } catch (e) {
+      debugPrint('Personal archive unavailable: $e');
+    }
+  }
+
   @override
   void didUpdateWidget(covariant CompareScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.protocolCloudRepository != widget.protocolCloudRepository) {
+      _loadPersonalCloudProtocols();
+    }
     if (oldWidget.organizationAccess.organizationId !=
         widget.organizationAccess.organizationId) {
       _loadCustomerDirectory();
@@ -606,9 +683,9 @@ class _CompareScreenState extends State<CompareScreen> {
           }
         }
       }
-    } else {
-      active = await ReferenceStorage.loadActiveProfile();
     }
+    // A new personal check starts empty. Saved references remain available
+    // through the reference menu; only an assigned organization job restores one.
     if (!mounted) return;
     setState(() {
       _savedReferences = refs;
@@ -1458,7 +1535,10 @@ class _CompareScreenState extends State<CompareScreen> {
     if (ref == null || cmp == null || protocolId == null) return;
     setState(() => _aiLoading = true);
     try {
-      final analysis = await AiCompareService.analyze(ref, cmp);
+      final analysis = await AiCompareService.analyze(ref, cmp,
+          organizationId: widget.organizationAccess.organizationId,
+          jobId: _currentJobId,
+          enterprise: widget.entitlements.plan == PlanTier.enterprise);
       if (!mounted || _activeProtocolId != protocolId) return;
       setState(() => _aiResult = analysis);
       await _saveCheckResult();
@@ -1622,7 +1702,11 @@ class _CompareScreenState extends State<CompareScreen> {
     final jobNumber = _currentJobNumber;
     final jobId = _currentJobId;
     var maxNo = _serverSampleCount;
-    for (final p in _scopedCheckHistory) {
+    for (final p in [
+      ..._scopedCheckHistory,
+      ..._personalCloudProtocols,
+      ..._personalPendingProtocols
+    ]) {
       final sameJob = p.jobId == jobId ||
           (jobNumber.isNotEmpty && p.jobNumber == jobNumber);
       if (sameJob) maxNo = max(maxNo, p.sampleNo);
@@ -1694,6 +1778,13 @@ class _CompareScreenState extends State<CompareScreen> {
     if (widget.inspectionUnit != null) {
       if (!_isInspectionSpecialist || _result != null) return;
     }
+    final comparisonSettings = await CompareSettingsService.load();
+    if (!mounted) return;
+    final comparisonPixelStep = comparisonSettings.pixelStepFor(
+      fullComparisonAllowed: _allows(ProductCapability.exactDeltaE),
+    );
+    final useTrimatrix = comparisonSettings.trimatrixEnabled;
+    final fastComparison = !useTrimatrix && comparisonPixelStep > 1;
     final preservedTimedSteps = _timedSteps
         .where(
           (s) =>
@@ -1744,7 +1835,11 @@ class _CompareScreenState extends State<CompareScreen> {
     _resultCmpCtrl.value = Matrix4.identity();
     try {
       _startTimedStage(
-        'Этап 1/4: проверяю ч/б геометрию и Delta E уровня 2...',
+        useTrimatrix
+            ? 'Этап 1/4: Триматрикс — зонное сравнение…'
+            : fastComparison
+                ? 'Этап 1/4: быстрая проверка геометрии и цвета через пиксель…'
+                : 'Этап 1/4: полная проверка геометрии и цвета по каждому пикселю…',
       );
       await _yieldUi();
       final measurementSettings = await ColorMeasurementSettingsService.load();
@@ -1757,15 +1852,22 @@ class _CompareScreenState extends State<CompareScreen> {
       final compareResult = await CompareService.compare(
         ref,
         cmp,
-        pixelStep: 2,
+        pixelStep: comparisonPixelStep,
+        trimatrixEnabled: useTrimatrix,
         measurementSettings: measurementSettings,
         onProgress: (message) => _setCompareStatus(message),
       );
       if (!mounted) return;
       setState(() {
         _result = compareResult;
+        _exactDeltaEReady = !fastComparison;
       });
-      _finishTimedStage(label: 'ЧБ геометрия и Delta E (уровень 2)');
+      _finishTimedStage(
+          label: useTrimatrix
+              ? 'Триматрикс · зонная пирамида и ЧБ геометрия'
+              : fastComparison
+                  ? 'ЧБ геометрия и цвет · быстрая проверка'
+                  : 'ЧБ геометрия и цвет · полная проверка');
       _setCompareStatus(_geometryStatusLine(compareResult));
 
       if (_allows(ProductCapability.barcode)) {
@@ -1849,8 +1951,11 @@ class _CompareScreenState extends State<CompareScreen> {
       try {
         await _saveCheckResult();
         _setCompareStatus(
-          'Предварительная проверка готова. '
-          'Откройте «ΔE цвет» для точного расчёта.',
+          useTrimatrix
+              ? 'Проверка Триматрикс завершена.'
+              : fastComparison
+                  ? 'Предварительная проверка готова. Откройте «ΔE цвет» для полного расчёта.'
+                  : 'Полная проверка готова. Цвет рассчитан по каждому пикселю.',
         );
       } on DailyCheckLimitException catch (error) {
         _showDailyCheckLimit(error.snapshot);
@@ -1931,23 +2036,13 @@ class _CompareScreenState extends State<CompareScreen> {
         measurementSettings: _measurementSettings,
         onProgress: (message) => _setCompareStatus(message),
       );
-      final labFuture = OpenCvService.compareImages(ref, cmp);
       final exact = await exactFuture;
-      final lab = await labFuture;
       if (!mounted) return;
       final current = _result ?? preliminary;
       setState(() {
         _result = CompareResult(
           similarity: exact.similarity,
           ssim: current.ssim,
-          labScore: lab?.score ?? current.labScore,
-          labLevel0: lab?.level0 ?? current.labLevel0,
-          labLevel1: lab?.level1 ?? current.labLevel1,
-          labLevel2: lab?.level2 ?? current.labLevel2,
-          labLevel3: lab?.level3 ?? current.labLevel3,
-          shiftDL: lab?.shiftDL ?? current.shiftDL,
-          shiftDA: lab?.shiftDA ?? current.shiftDA,
-          shiftDB: lab?.shiftDB ?? current.shiftDB,
           meanDeltaE: exact.meanDeltaE,
           maxDeltaE: exact.maxDeltaE,
           defectZoneCount: exact.defectZoneCount,
@@ -2046,20 +2141,38 @@ class _CompareScreenState extends State<CompareScreen> {
         comment: 'Изображения загружены, обрезка и калибровка применены.',
       ),
       CheckProtocolStage(
-        name: _exactDeltaEReady
-            ? 'Цветовая карта ${_measurementSettings.deltaEFormula.shortLabel}'
-            : 'Цветовая карта ${_measurementSettings.deltaEFormula.shortLabel} (уровень 2)',
+        name: r.isTrimatrix
+            ? 'Триматрикс · зонное сравнение'
+            : _exactDeltaEReady
+                ? 'Цветовая карта ${_measurementSettings.deltaEFormula.shortLabel}'
+                : 'Цветовая карта ${_measurementSettings.deltaEFormula.shortLabel} (быстрая проверка)',
         status: _exactDeltaEReady
             ? (colorOk ? 'OK' : 'Внимание')
             : 'Предварительно',
         metric:
             'max ${_fmt(r.maxDeltaE)} · среднее ${_fmt(r.meanDeltaE)} · ${r.diffPercent.toStringAsFixed(1)}%',
-        comment: !_exactDeltaEReady
-            ? 'Быстрая оценка через пиксель. Для точного заключения откройте «ΔE цвет».'
-            : colorOk
-                ? 'Цветовые отклонения в пределах рабочего порога.'
-                : 'Есть зоны с заметным цветовым отличием.',
+        comment: r.isTrimatrix
+            ? 'Пирамида 3×3 → 9×9 → 27×27, сохранённый алгоритм Триматрикс.'
+            : !_exactDeltaEReady
+                ? 'Быстрая оценка через пиксель. Для точного заключения откройте «ΔE цвет».'
+                : colorOk
+                    ? 'Цветовые отклонения в пределах рабочего порога.'
+                    : 'Есть зоны с заметным цветовым отличием.',
       ),
+      if (r.isTrimatrix)
+        for (final (label, values) in [
+          ('Общий', r.labLevel0),
+          ('3×3', r.labLevel1),
+          ('9×9', r.labLevel2),
+          ('27×27', r.labLevel3),
+        ])
+          CheckProtocolStage(
+            name: 'Триматрикс · $label',
+            status: 'INFO',
+            metric:
+                'среднее ${_fmt(_meanOf(values))} · max ${_fmt(_maxOf(values))}',
+            comment: '${values?.length ?? 0} зон. Сохранённая зонная схема.',
+          ),
       CheckProtocolStage(
         name: 'Геометрия ЧБ',
         status: geometryOk ? 'OK' : 'Внимание',
@@ -2174,6 +2287,35 @@ class _CompareScreenState extends State<CompareScreen> {
         replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
     final protocol = CheckProtocol(
       id: protocolId,
+      executorName: widget.executorName,
+      sampleKey: replacingCurrent
+          ? _currentProtocol?.sampleKey ?? ''
+          : repeat?.protocol?.sampleKey.isNotEmpty == true
+              ? repeat!.protocol!.sampleKey
+              : '$_currentJobId/$sampleNumber',
+      attemptNumber: replacingCurrent
+          ? _currentProtocol?.attemptNumber ?? 1
+          : repeat == null
+              ? 1
+              : repeat.attempts.isNotEmpty
+                  ? repeat.attempts.last.attemptNumber + 1
+                  : CheckProtocol.nextAttemptNumber(repeat.protocol!, [
+                      ..._personalCloudProtocols,
+                      ..._personalPendingProtocols,
+                      ...CheckHistoryService.checks.value
+                    ]),
+      comparisonParameters: replacingCurrent &&
+              _currentProtocol?.comparisonParameters.isNotEmpty == true
+          ? _currentProtocol!.comparisonParameters
+          : {
+              'deltaEFormula': _measurementSettings.deltaEFormula.name,
+              'apertureMm': _measurementSettings.aperture.diameterMm,
+              'captureLighting': _cameraCaptureSettings.lighting.name,
+              'captureFilter': _cameraCaptureSettings.opticalFilter.name,
+              'cameraProfile': _comparisonCameraProfile?.toJson(),
+              'referenceLayout': _layoutProfile?.toJson(),
+              'algorithm': r.isTrimatrix ? 'trimatrix' : 'pixel',
+            },
       createdAt: now,
       ownerUserId: widget.historyOwnerId,
       organizationId: widget.organizationAccess.organizationId ?? '',
@@ -2198,6 +2340,7 @@ class _CompareScreenState extends State<CompareScreen> {
       captureFilter: _cameraCaptureSettings.opticalFilter.label,
       cameraProfileId: _comparisonCameraProfile?.id ?? '',
       cameraProfileName: _comparisonCameraProfile?.name ?? '',
+      comparisonAlgorithm: r.isTrimatrix ? 'trimatrix' : 'pixel',
       apertureMm: _measurementSettings.aperture.diameterMm,
       aiAnalysisPerformed: _aiResult != null,
       aiVerdict: _aiResult?.verdict ?? '',
@@ -2238,12 +2381,28 @@ class _CompareScreenState extends State<CompareScreen> {
         _currentProtocol = protocol;
       });
     }
-    await CheckHistoryService.saveLast(protocol);
+    var cloudManaged = false;
+    if (widget.organizationAccess.organizationId == null) {
+      final settings =
+          await StorageSettingsService.load(scope: widget.storageSettingsScope);
+      if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
+        cloudManaged = true;
+        await PersonalProtocolCache.retain(protocol,
+            reference: _refImg, sample: _cmpImg, preview: r.diffL3);
+      }
+    }
+    await CheckHistoryService.saveLast(
+        cloudManaged
+            ? PersonalProtocolCache.summary(protocol, uploaded: false)
+            : protocol,
+        retainAll: widget.protocolCloudRepository is PersonalProtocolArchive);
     final refImage = _refImg;
     final cmpImage = _cmpImg;
-    _cloudProtocolSyncQueue = _cloudProtocolSyncQueue.then(
-      (_) => _syncProtocolToCloud(protocol, r.diffL3, refImage, cmpImage),
-    );
+    _cloudProtocolSyncQueue =
+        _cloudProtocolSyncQueue.catchError((Object _) {}).then(
+              (_) =>
+                  _syncProtocolToCloud(protocol, r.diffL3, refImage, cmpImage),
+            );
     unawaited(_cloudProtocolSyncQueue);
     if (mounted) {
       setState(() {
@@ -2264,32 +2423,64 @@ class _CompareScreenState extends State<CompareScreen> {
     Uint8List? refImage,
     Uint8List? cmpImage,
   ) async {
-    final repository = widget.protocolCloudRepository;
-    if (repository == null) return;
-    final settings = await StorageSettingsService.load(
-      scope: widget.storageSettingsScope,
-    );
-    if (settings.primaryLocation == AssetStorageLocation.device ||
-        !settings.syncProtocolMetadata) {
-      return;
-    }
-    final usesManagedCloud =
-        settings.primaryLocation == AssetStorageLocation.supabaseStorage;
-    if (usesManagedCloud &&
-        (!_allows(ProductCapability.cloudSync) ||
-            !_allows(ProductCapability.cloudAssets))) {
-      return;
-    }
+    if (mounted) setState(() => _cloudSaveState[protocol.id] = 'На устройстве');
     try {
+      final repository = widget.protocolCloudRepository;
+      if (repository == null) return;
+      final settings = await StorageSettingsService.load(
+        scope: widget.storageSettingsScope,
+      );
+      if (settings.primaryLocation == AssetStorageLocation.device ||
+          !settings.syncProtocolMetadata) {
+        return;
+      }
+      if (!_allows(ProductCapability.cloudSync) ||
+          !_allows(ProductCapability.cloudAssets)) {
+        return;
+      }
+      if (mounted) {
+        setState(() => _cloudSaveState[protocol.id] = 'Отправляется…');
+      }
       final preview = !settings.syncPreviews || differenceMap == null
           ? null
-          : await ProtocolPreviewService.create(differenceMap);
+          : settings.primaryLocation == AssetStorageLocation.googleDrive
+              ? differenceMap
+              : await ProtocolPreviewService.create(differenceMap);
       await repository.saveProtocol(
         protocol,
         previewPng: preview,
         referenceImage: settings.syncOriginals ? refImage : null,
         sampleImage: settings.syncOriginals ? cmpImage : null,
       );
+      if (widget.organizationAccess.organizationId == null &&
+          settings.primaryLocation == AssetStorageLocation.googleDrive) {
+        try {
+          await PersonalProtocolCache.confirmed(protocol);
+          if (settings.syncOriginals &&
+              refImage != null &&
+              protocol.referenceId.isNotEmpty &&
+              !CheckHistoryService.checks.value.any((p) =>
+                  p.referenceId == protocol.referenceId &&
+                  (p.ownerUserId != protocol.ownerUserId ||
+                      p.organizationId.isNotEmpty))) {
+            await ReferenceStorage.releaseUnboundCopy(protocol.referenceId);
+          }
+        } catch (e) {
+          debugPrint('Cloud saved; local cleanup deferred: $e');
+        }
+        if (mounted) {
+          setState(() {
+            _personalCloudProtocols = [
+              protocol,
+              ..._personalCloudProtocols.where((p) => p.id != protocol.id)
+            ];
+            _cloudSaveState[protocol.id] = 'Google Drive ✓';
+            _personalPendingProtocols.removeWhere((p) => p.id == protocol.id);
+          });
+        }
+      } else if (mounted) {
+        setState(() => _cloudSaveState[protocol.id] = 'Облако ✓');
+      }
       _setCompareStatus(
         settings.syncOriginals
             ? 'Протокол, эталон, образец и результат сохранены.'
@@ -2298,6 +2489,9 @@ class _CompareScreenState extends State<CompareScreen> {
                 : 'Протокол и превью карты отличий сохранены в облаке.',
       );
     } catch (error, stackTrace) {
+      if (mounted) {
+        setState(() => _cloudSaveState[protocol.id] = 'Ошибка отправки');
+      }
       debugPrint('Cloud protocol sync failed: $error\n$stackTrace');
       _setCompareStatus(
         'Протокол сохранён на устройстве, но облачный архив не сохранён. '
@@ -2483,7 +2677,9 @@ class _CompareScreenState extends State<CompareScreen> {
 
   Future<void> _startNextSample() async {
     if (!_canStartNextSample) return;
-    final restoreReference = _isRepeatingSample;
+    final wasRepeating = _isRepeatingSample;
+    final restoreReference =
+        wasRepeating && widget.organizationAccess.organizationId != null;
     final nextSampleNumber = _nextSampleNumberFor(minValue: _sampleNo + 1);
     setState(() {
       _workspaceView = _WorkspaceView.sample;
@@ -2498,8 +2694,8 @@ class _CompareScreenState extends State<CompareScreen> {
       _tempCmpPts = [];
       _clearComputedResultState();
       _referenceReplacementBackup = null;
+      if (wasRepeating) _repeatSample = null;
       if (restoreReference) {
-        _repeatSample = null;
         _refImg = null;
         _refImgSize = null;
         _refAligned = null;
@@ -2526,7 +2722,20 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _showSavedReferencePicker() async {
-    if (_savedReferences.isEmpty) {
+    final choices = List<SavedReferenceProfile>.of(_savedReferences);
+    final cloudReferences = <String>{};
+    for (final p in _personalCloudProtocols) {
+      if (!choices.any((r) => r.id == p.referenceId) &&
+          cloudReferences.add(p.referenceId)) {
+        choices.add(SavedReferenceProfile(
+            id: 'cloud:${p.id}',
+            label: '${p.referenceLabel} · Google Drive',
+            bytes: Uint8List(0),
+            layoutProfile: null,
+            createdAt: p.createdAt));
+      }
+    }
+    if (choices.isEmpty) {
       await xpDlg(
         context,
         'Сохранённые эталоны',
@@ -2534,7 +2743,7 @@ class _CompareScreenState extends State<CompareScreen> {
       );
       return;
     }
-    final selected = await showModalBottomSheet<SavedReferenceProfile>(
+    var selected = await showModalBottomSheet<SavedReferenceProfile>(
       context: context,
       showDragHandle: true,
       builder: (context) => SafeArea(
@@ -2552,9 +2761,9 @@ class _CompareScreenState extends State<CompareScreen> {
             Flexible(
               child: ListView.builder(
                 shrinkWrap: true,
-                itemCount: _savedReferences.length,
+                itemCount: choices.length,
                 itemBuilder: (context, index) {
-                  final reference = _savedReferences[index];
+                  final reference = choices[index];
                   return ListTile(
                     title: Text(reference.label),
                     subtitle: Text(
@@ -2572,6 +2781,26 @@ class _CompareScreenState extends State<CompareScreen> {
       ),
     );
     if (selected == null || !mounted) return;
+    if (selected.id.startsWith('cloud:')) {
+      final protocol = _personalCloudProtocols
+          .where((p) => 'cloud:${p.id}' == selected!.id)
+          .first;
+      try {
+        final bytes =
+            await (widget.protocolCloudRepository as PersonalProtocolArchive)
+                .loadReference(protocol);
+        if (bytes == null) throw StateError('Эталон отсутствует в облаке.');
+        selected = SavedReferenceProfile(
+            id: protocol.referenceId,
+            label: protocol.referenceLabel,
+            bytes: bytes,
+            layoutProfile: null,
+            createdAt: protocol.createdAt);
+      } catch (e) {
+        if (mounted) await xpDlg(context, 'Эталон не открыт', e.toString());
+        return;
+      }
+    }
     if (_isRepeatingSample) {
       await _activateSavedReference(selected, showMessage: false);
       return;
@@ -2818,6 +3047,14 @@ class _CompareScreenState extends State<CompareScreen> {
   List<ProductionInspectionDecision> _sampleDecisionActions(
     _SampleLedgerEntry entry,
   ) {
+    if (_canDecidePersonalSample(entry)) {
+      return [
+        if (_sampleLedgerDecision(entry) != 'approved')
+          ProductionInspectionDecision.approved,
+        if (_sampleLedgerDecision(entry) != 'blocked')
+          ProductionInspectionDecision.blocked,
+      ];
+    }
     final attempt = entry.attempts.lastOrNull;
     if (!_isInspectionSpecialist ||
         attempt == null ||
@@ -2835,6 +3072,18 @@ class _CompareScreenState extends State<CompareScreen> {
       _ => const [ProductionInspectionDecision.blocked],
     };
   }
+
+  bool _canDecidePersonalSample(_SampleLedgerEntry entry) =>
+      widget.organizationAccess.organizationId == null &&
+      !widget.entitlements.usesOrganizationPlan &&
+      widget.entitlements.plan != PlanTier.free &&
+      widget.historyOwnerId.isNotEmpty &&
+      widget.historyOwnerId != 'guest' &&
+      entry.attempts.isEmpty &&
+      entry.protocol?.localSummary == false &&
+      entry.protocol?.archived == false &&
+      entry.protocol?.organizationId == '' &&
+      entry.protocol?.ownerUserId == widget.historyOwnerId;
 
   Future<void> _chooseSampleCameraProfile() async {
     final profilesFuture = CameraCalibrationProfileService.loadAll(
@@ -2954,7 +3203,7 @@ class _CompareScreenState extends State<CompareScreen> {
   ) async {
     if (view == _WorkspaceView.sample && value.startsWith('sample-')) {
       final entry = _currentSampleMenuEntry;
-      if (entry == null || entry.attempts.isEmpty) return;
+      if (entry == null) return;
       if (value == 'sample-retry') {
         await _prepareSampleRetry(entry);
       } else {
@@ -2962,7 +3211,7 @@ class _CompareScreenState extends State<CompareScreen> {
             ? ProductionInspectionDecision.approved
             : ProductionInspectionDecision.blocked;
         if (!_comparing && _sampleDecisionActions(entry).contains(decision)) {
-          await _decideSample(entry.sampleNo, entry.attempts.last, decision);
+          await _decideSample(entry, decision);
         }
       }
       return;
@@ -3336,20 +3585,23 @@ class _CompareScreenState extends State<CompareScreen> {
                         ),
                       ),
                     if (sampleEntry != null &&
-                        _isInspectionSpecialist &&
-                        sampleEntry.attempts.isNotEmpty) ...[
+                        ((_isInspectionSpecialist &&
+                                sampleEntry.attempts.isNotEmpty) ||
+                            _canDecidePersonalSample(sampleEntry))) ...[
                       const PopupMenuDivider(),
                       PopupMenuItem<String>(
                         enabled: false,
                         child: Text(
                             'Действия с образцом №${sampleEntry.sampleNo}'),
                       ),
-                      PopupMenuItem(
-                        key: const ValueKey('sample-menu-retry'),
-                        value: 'sample-retry',
-                        enabled: _canPrepareSampleRetry,
-                        child: const Text('Проверить ещё раз'),
-                      ),
+                      if (sampleEntry.attempts.isNotEmpty ||
+                          _canDecidePersonalSample(sampleEntry))
+                        PopupMenuItem(
+                          key: const ValueKey('sample-menu-retry'),
+                          value: 'sample-retry',
+                          enabled: _canPrepareSampleRetry,
+                          child: const Text('Проверить ещё раз'),
+                        ),
                       for (final decision
                           in _sampleDecisionActions(sampleEntry))
                         PopupMenuItem(
@@ -3438,6 +3690,10 @@ class _CompareScreenState extends State<CompareScreen> {
         onSelected: _handleWorkspaceMenu,
         itemBuilder: (context) => hasResult
             ? [
+                if (widget.onOpenPersonalChecks != null)
+                  const PopupMenuItem(
+                      value: 'personalLibrary',
+                      child: Text('Проверки и архив')),
                 const PopupMenuItem(
                   value: 'data',
                   child: Text('Результат и параметры'),
@@ -3464,6 +3720,10 @@ class _CompareScreenState extends State<CompareScreen> {
                 ),
               ]
             : [
+                if (widget.onOpenPersonalChecks != null)
+                  const PopupMenuItem(
+                      value: 'personalLibrary',
+                      child: Text('Проверки и архив')),
                 const PopupMenuItem(
                   value: 'steps',
                   child: Text('Все этапы'),
@@ -3487,6 +3747,11 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _handleWorkspaceMenu(String value) async {
+    if (value == 'personalLibrary') {
+      await widget.onOpenPersonalChecks?.call();
+      await _loadPersonalCloudProtocols();
+      return;
+    }
     switch (value) {
       case 'steps':
         _showWorkflowSheet();
@@ -4307,14 +4572,18 @@ class _CompareScreenState extends State<CompareScreen> {
             children: [
               mode(
                 _ResultMapMode.deltaE,
-                _exactDeltaEComputing
-                    ? 'ΔE · расчёт'
-                    : _exactDeltaEReady
-                        ? 'ΔE · точно'
-                        : _allows(ProductCapability.exactDeltaE)
-                            ? 'ΔE цвет'
-                            : 'ΔE · оценка',
-                'Цветовая карта Delta E',
+                _result?.isTrimatrix == true
+                    ? 'Триматрикс'
+                    : _exactDeltaEComputing
+                        ? 'ΔE · расчёт'
+                        : _exactDeltaEReady
+                            ? 'ΔE · точно'
+                            : _allows(ProductCapability.exactDeltaE)
+                                ? 'ΔE цвет'
+                                : 'ΔE · оценка',
+                _result?.isTrimatrix == true
+                    ? 'Карта зон Триматрикс'
+                    : 'Цветовая карта Delta E',
                 Icons.palette_outlined,
               ),
               mode(
@@ -4889,10 +5158,19 @@ class _CompareScreenState extends State<CompareScreen> {
   List<CheckProtocol> _protocolsForCurrentJob(
     List<CheckProtocol> protocols,
   ) {
+    final merged = {
+      for (final p in _personalCloudProtocols) p.id: p,
+      for (final p in _personalPendingProtocols) p.id: p
+    };
+    for (final p in protocols) {
+      if (!p.localSummary || !merged.containsKey(p.id)) merged[p.id] = p;
+    }
+    protocols = merged.values.toList();
     final organizationId = widget.organizationAccess.organizationId ?? '';
     final jobId = _currentJobId;
     final jobNumber = _currentJobNumber;
     final list = protocols.where((protocol) {
+      if (protocol.archived) return false;
       final sameScope = organizationId.isNotEmpty
           ? protocol.organizationId == organizationId
           : protocol.organizationId.isEmpty &&
@@ -4904,7 +5182,8 @@ class _CompareScreenState extends State<CompareScreen> {
     final result = _result;
     final current = _currentProtocol ??
         (result == null ? null : _currentProtocolForSharing(result));
-    if (current != null && !list.any((protocol) => protocol.id == current.id)) {
+    if (current != null && !current.archived) {
+      list.removeWhere((p) => p.id == current.id);
       list.add(current);
     }
     list.sort((a, b) {
@@ -5123,6 +5402,8 @@ class _CompareScreenState extends State<CompareScreen> {
           _sampleLedgerCell('AI-анализ', flex: 5, bold: true),
           _sampleLedgerCell('Этап', flex: 3, bold: true),
           _sampleLedgerCell('Статус', flex: 5, bold: true),
+          if (widget.organizationAccess.organizationId == null)
+            _sampleLedgerCell('Хранение', flex: 5, bold: true),
           _sampleLedgerCell('Работа', flex: 4, bold: true),
           _sampleLedgerCell('Заказчик', flex: 4, bold: true),
           _sampleLedgerCell('Проверок', flex: 3, bold: true),
@@ -5208,7 +5489,9 @@ class _CompareScreenState extends State<CompareScreen> {
                         flex: 4,
                       ),
                       _sampleLedgerCell(
-                          '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
+                          protocol?.localSummary == true
+                              ? '—'
+                              : '${_sampleLedgerScore(entry).toStringAsFixed(1)}%',
                           flex: 3),
                       _sampleAiCell(
                         entry,
@@ -5231,6 +5514,15 @@ class _CompareScreenState extends State<CompareScreen> {
                           child: _sampleStatusBadge(entry),
                         ),
                       ),
+                      if (widget.organizationAccess.organizationId == null)
+                        _sampleLedgerCell(
+                            _cloudSaveState[protocol?.id] ??
+                                (protocol?.cloudLocation.isNotEmpty == true ||
+                                        _personalCloudProtocols
+                                            .any((p) => p.id == protocol?.id)
+                                    ? 'Google Drive ✓'
+                                    : 'На устройстве'),
+                            flex: 5),
                       _sampleLedgerCell(
                           attempt?.jobNumber ?? protocol?.jobNumber ?? '',
                           flex: 4),
@@ -5238,9 +5530,14 @@ class _CompareScreenState extends State<CompareScreen> {
                           attempt?.customerName ?? protocol?.customerName ?? '',
                           flex: 4),
                       _sampleLedgerCell(
-                          attempt == null ? '1' : '${entry.attempts.length}',
+                          attempt == null
+                              ? '${protocol?.attemptNumber ?? 1}'
+                              : '${entry.attempts.length}',
                           flex: 3),
-                      _sampleLedgerCell(attempt?.attemptedByName ?? '',
+                      _sampleLedgerCell(
+                          attempt?.attemptedByName ??
+                              protocol?.executorName ??
+                              '',
                           flex: 4),
                       _sampleLedgerCell(
                           attempt?.decisionNote ??
@@ -5308,7 +5605,10 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   bool get _canPrepareSampleRetry =>
-      _isInspectionSpecialist &&
+      (_isInspectionSpecialist ||
+          (widget.organizationAccess.organizationId == null &&
+              widget.historyOwnerId != 'guest' &&
+              widget.entitlements.plan != PlanTier.free)) &&
       !_referenceRestorePending &&
       !_imageBusy &&
       !_comparing &&
@@ -5320,7 +5620,8 @@ class _CompareScreenState extends State<CompareScreen> {
 
   Widget _sampleStageCell(_SampleLedgerEntry entry) {
     const color = Color(0xFFFFA253);
-    if (!_isInspectionSpecialist || entry.attempts.isEmpty) {
+    if ((!_isInspectionSpecialist || entry.attempts.isEmpty) &&
+        !_canDecidePersonalSample(entry)) {
       return _sampleLedgerCell('Проверен', flex: 3, color: color, bold: true);
     }
     return Expanded(
@@ -5335,24 +5636,27 @@ class _CompareScreenState extends State<CompareScreen> {
           itemBuilder: (context) => const [
             PopupMenuItem(value: true, child: Text('Проверить ещё раз')),
           ],
-          child: const Padding(
-            padding: EdgeInsets.symmetric(vertical: 6),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Flexible(
                   child: Text(
-                    'Проверен',
+                    entry.protocol?.attemptNumber != null &&
+                            entry.protocol!.attemptNumber > 1
+                        ? 'Проверен ${entry.protocol!.attemptNumber}'
+                        : 'Проверен',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
+                    style: const TextStyle(
                       color: color,
                       fontSize: 10,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
                 ),
-                Icon(Icons.expand_more, color: color, size: 12),
+                const Icon(Icons.expand_more, color: color, size: 12),
               ],
             ),
           ),
@@ -5363,10 +5667,12 @@ class _CompareScreenState extends State<CompareScreen> {
 
   Future<void> _prepareSampleRetry(_SampleLedgerEntry entry) async {
     if (!_canPrepareSampleRetry) return;
-    final attempt = entry.attempts.last;
+    if (entry.attempts.isEmpty && !_canDecidePersonalSample(entry)) return;
+    final attempt = entry.attempts.lastOrNull;
     final organizationId = widget.organizationAccess.organizationId;
     final repository = widget.protocolCloudRepository;
-    final usesCurrentReference = _activeProtocolId == attempt.protocolId;
+    final usesCurrentReference =
+        _activeProtocolId == (attempt?.protocolId ?? entry.protocol?.id);
     final currentReference = usesCurrentReference ? _refImg : null;
     final currentProfile = usesCurrentReference ? _layoutProfile : null;
     final currentSize = usesCurrentReference ? _refImgSize : null;
@@ -5379,7 +5685,28 @@ class _CompareScreenState extends State<CompareScreen> {
     var referenceFailed = false;
     try {
       if (reference == null &&
+          organizationId == null &&
+          repository is PersonalProtocolArchive &&
+          entry.protocol != null) {
+        try {
+          reference = await (repository as PersonalProtocolArchive)
+              .loadReference(entry.protocol!);
+        } catch (_) {
+          referenceFailed = true;
+        }
+      }
+      if (reference == null && organizationId == null) {
+        reference = await PersonalProtocolCache.reference(entry.protocol!);
+      }
+      if (reference == null && organizationId == null) {
+        final saved = (await ReferenceStorage.loadProfiles())
+            .where((r) => r.id == entry.protocol?.referenceId)
+            .firstOrNull;
+        reference = saved?.bytes;
+      }
+      if (reference == null &&
           organizationId != null &&
+          attempt != null &&
           repository is OrganizationProtocolReference) {
         reference = await (repository as OrganizationProtocolReference)
             .loadOrganizationReference(
@@ -5395,13 +5722,17 @@ class _CompareScreenState extends State<CompareScreen> {
       if (mounted) setState(() => _imageBusy = false);
     }
     if (!mounted ||
-        _currentJobId != attempt.jobId ||
+        (attempt != null && _currentJobId != attempt.jobId) ||
         widget.organizationAccess.organizationId != organizationId) {
       return;
     }
     setState(() {
       _clearComputedResultState();
       _repeatSample = entry;
+      if (attempt == null && entry.protocol != null) {
+        _cloudJobId = entry.protocol!.jobId;
+        _jobNumber = entry.protocol!.jobNumber;
+      }
       _sampleNo = entry.sampleNo;
       _workspaceView = _WorkspaceView.reference;
       _refImg = reference;
@@ -5575,13 +5906,12 @@ class _CompareScreenState extends State<CompareScreen> {
       color: color.withValues(alpha: actionable ? 0.16 : 0.09),
       shape: shape,
       clipBehavior: Clip.antiAlias,
-      child: chooseDecision && attempt != null
+      child: chooseDecision
           ? PopupMenuButton<ProductionInspectionDecision>(
               key: ValueKey('sample-decision-${entry.key}'),
               tooltip: 'Назначить решение',
               enabled: !_productionDecisionBusy && !_comparing,
-              onSelected: (decision) =>
-                  _decideSample(entry.sampleNo, attempt, decision),
+              onSelected: (decision) => _decideSample(entry, decision),
               itemBuilder: (context) => const [
                 PopupMenuItem(
                   value: ProductionInspectionDecision.approved,
@@ -5594,7 +5924,7 @@ class _CompareScreenState extends State<CompareScreen> {
               ],
               child: content,
             )
-          : action != null && attempt != null
+          : action != null
               ? Tooltip(
                   message: actionLabel,
                   child: InkWell(
@@ -5603,7 +5933,7 @@ class _CompareScreenState extends State<CompareScreen> {
                     hoverColor: color.withValues(alpha: 0.16),
                     onTap: _productionDecisionBusy || _comparing
                         ? null
-                        : () => _decideSample(entry.sampleNo, attempt, action),
+                        : () => _decideSample(entry, action),
                     child: content,
                   ),
                 )
@@ -5617,13 +5947,19 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _decideSample(
-    int sampleNo,
-    ProductionInspectionHistoryItem attempt,
+    _SampleLedgerEntry entry,
     ProductionInspectionDecision decision,
   ) async {
+    final sampleNo = entry.sampleNo;
+    final attempt = entry.attempts.lastOrNull;
+    final personal = _canDecidePersonalSample(entry);
     final workflow = widget.productionWorkflowService;
-    if (!_isInspectionSpecialist ||
-        workflow == null ||
+    if ((!personal &&
+            (!_isInspectionSpecialist ||
+                workflow == null ||
+                attempt == null)) ||
+        !_sampleDecisionActions(entry).contains(decision) ||
+        _comparing ||
         _productionDecisionBusy) {
       return;
     }
@@ -5662,14 +5998,67 @@ class _CompareScreenState extends State<CompareScreen> {
 
     setState(() => _productionDecisionBusy = true);
     try {
-      await workflow.decideInspection(
-        attemptId: attempt.attemptId,
-        expectedStatus: attempt.decisionStatus,
-        decision: decision,
-        note: note.trim(),
-      );
-      if (!mounted) return;
-      await _loadInspectionHistory();
+      if (personal) {
+        final local = CheckHistoryService.checks.value
+            .where((protocol) =>
+                protocol.id == entry.protocol!.id &&
+                protocol.ownerUserId == widget.historyOwnerId &&
+                protocol.organizationId.isEmpty)
+            .firstOrNull;
+        final original =
+            local == null || local.localSummary ? entry.protocol : local;
+        if (original == null ||
+            original.inspectionDecision != entry.protocol!.inspectionDecision) {
+          throw StateError('Решение изменилось. Выберите статус ещё раз.');
+        }
+        final at = DateTime.now();
+        final updated = CheckProtocol.fromJson({
+          ...original.toJson(),
+          'inspectionDecision': approve ? 'approved' : 'blocked',
+          'inspectionDecisionNote': note.trim(),
+          'inspectionDecisionAt': at.toIso8601String(),
+        });
+        final settings = await StorageSettingsService.load(
+            scope: widget.storageSettingsScope);
+        if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
+          await PersonalProtocolCache.retain(updated);
+        }
+        final index =
+            settings.primaryLocation == AssetStorageLocation.googleDrive
+                ? PersonalProtocolCache.summary(updated, uploaded: false)
+                : updated;
+        if (local == null) {
+          await CheckHistoryService.saveLast(index, retainAll: true);
+        } else {
+          await CheckHistoryService.updateProtocol(index);
+        }
+        if (!mounted) return;
+        setState(() => _personalPendingProtocols = [
+              updated,
+              ..._personalPendingProtocols.where((p) => p.id != updated.id)
+            ]);
+        if (_currentProtocol?.id == updated.id) {
+          setState(() {
+            _currentProtocol = updated;
+            _inspectionDecision = updated.inspectionDecision!;
+            _inspectionDecisionNote = updated.inspectionDecisionNote ?? '';
+            _inspectionDecisionAt = at;
+          });
+        }
+        _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
+            .catchError((Object _) {})
+            .then((_) => _syncProtocolToCloud(updated, null, null, null));
+        unawaited(_cloudProtocolSyncQueue);
+      } else {
+        await workflow!.decideInspection(
+          attemptId: attempt!.attemptId,
+          expectedStatus: attempt.decisionStatus,
+          decision: decision,
+          note: note.trim(),
+        );
+        if (!mounted) return;
+        await _loadInspectionHistory();
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -6095,6 +6484,7 @@ class _CompareScreenState extends State<CompareScreen> {
           captureFilter: _cameraCaptureSettings.opticalFilter.label,
           cameraProfileId: _comparisonCameraProfile?.id ?? '',
           cameraProfileName: _comparisonCameraProfile?.name ?? '',
+          comparisonAlgorithm: result.isTrimatrix ? 'trimatrix' : 'pixel',
           apertureMm: _measurementSettings.aperture.diameterMm,
           aiAnalysisPerformed: _aiResult != null,
           aiVerdict: _aiResult?.verdict ?? '',

@@ -95,7 +95,10 @@ class GoogleDriveCloudStorage implements CloudStorage {
   Future<CloudAsset> upload(CloudAssetUpload upload) async {
     _requirePersonalScope(upload.scope);
     final headers = await _requireHeaders();
-    final folderId = await _ensureRootFolder(headers);
+    var folderId = await _ensureRootFolder(headers);
+    for (final folder in upload.folders) {
+      folderId = await _ensureFolder(folder, folderId, headers);
+    }
     final existingId = await _findAssetId(upload.id, headers, folderId);
     final boundary = 'trimatrix-${DateTime.now().microsecondsSinceEpoch}';
     final metadata = <String, Object>{
@@ -265,7 +268,8 @@ class GoogleDriveCloudStorage implements CloudStorage {
     String folderId,
   ) async {
     final escaped = assetId.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
-    final query = "'$folderId' in parents and trashed = false and "
+    // Asset IDs already contain the owner. Search also finds legacy root files.
+    final query = "trashed = false and "
         "appProperties has { key='trimatrixAssetId' and value='$escaped' }";
     final response = await _http.get(
       Uri.https(_apiHost, '/drive/v3/files', {
@@ -281,6 +285,33 @@ class GoogleDriveCloudStorage implements CloudStorage {
     final files =
         (data['files'] as List? ?? const []).cast<Map<String, dynamic>>();
     return files.isEmpty ? null : files.first['id'] as String;
+  }
+
+  Future<String> _ensureFolder(CloudAssetFolder folder, String parent,
+      Map<String, String> headers) async {
+    final id = folder.id.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+    final response = await _http.get(
+        Uri.https(_apiHost, '/drive/v3/files', {
+          'q':
+              "'$parent' in parents and trashed = false and mimeType = '$_folderMimeType' and appProperties has { key='trimatrixFolderId' and value='$id' }",
+          'fields': 'files(id)',
+          'pageSize': '1',
+        }),
+        headers: headers);
+    _requireSuccess(response, operation: 'поиск папки');
+    final files = (jsonDecode(response.body)['files'] as List? ?? const []);
+    if (files.isNotEmpty) return files.first['id'] as String;
+    final created = await _http.post(
+        Uri.https(_apiHost, '/drive/v3/files', {'fields': 'id'}),
+        headers: {...headers, 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'name': folder.name,
+          'mimeType': _folderMimeType,
+          'parents': [parent],
+          'appProperties': {'trimatrixFolderId': folder.id}
+        }));
+    _requireSuccess(created, operation: 'создание папки');
+    return jsonDecode(created.body)['id'] as String;
   }
 
   void _requireSuccess(http.Response response, {required String operation}) {

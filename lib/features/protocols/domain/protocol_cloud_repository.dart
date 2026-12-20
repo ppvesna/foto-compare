@@ -46,6 +46,12 @@ abstract interface class OrganizationProtocolLookup {
   });
 }
 
+abstract interface class PersonalProtocolArchive {
+  Future<Uint8List?> loadReference(CheckProtocol protocol);
+  Future<void> setArchived(CheckProtocol protocol, bool archived);
+  Future<Uint8List> downloadBundle(CheckProtocol protocol);
+}
+
 abstract interface class OrganizationProtocolReference {
   Future<Uint8List?> loadOrganizationReference({
     required String organizationId,

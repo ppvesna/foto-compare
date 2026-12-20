@@ -56,16 +56,16 @@ class CheckHistoryService {
     }
   }
 
-  static Future<void> saveLast(CheckProtocol protocol) async {
+  static Future<void> saveLast(CheckProtocol protocol,
+      {bool retainAll = false}) async {
     lastCheck.value = protocol;
     bool sameScope(CheckProtocol candidate) =>
         candidate.ownerUserId == protocol.ownerUserId &&
         candidate.organizationId == protocol.organizationId;
-    final currentScope = checks.value
-        .where(
-          (candidate) => sameScope(candidate) && candidate.id != protocol.id,
-        )
-        .take(29);
+    final candidates = checks.value.where(
+      (candidate) => sameScope(candidate) && candidate.id != protocol.id,
+    );
+    final currentScope = retainAll ? candidates : candidates.take(29);
     final otherScopes =
         checks.value.where((candidate) => !sameScope(candidate));
     final next = [protocol, ...currentScope, ...otherScopes];
@@ -84,6 +84,29 @@ class CheckHistoryService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_lastCheckKey);
     await prefs.remove(_checksKey);
+  }
+
+  static Future<void> updateProtocol(CheckProtocol protocol) async {
+    final index = checks.value.indexWhere((candidate) =>
+        candidate.id == protocol.id &&
+        candidate.ownerUserId == protocol.ownerUserId &&
+        candidate.organizationId == protocol.organizationId);
+    if (index < 0) throw StateError('Проверка не найдена в истории.');
+    final next = List<CheckProtocol>.of(checks.value)..[index] = protocol;
+    final last = lastCheck.value;
+    final replaceLast = last?.id == protocol.id &&
+        last?.ownerUserId == protocol.ownerUserId &&
+        last?.organizationId == protocol.organizationId;
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setString(
+        _checksKey, jsonEncode(next.map((p) => p.toJson()).toList()))) {
+      throw StateError('Не удалось сохранить решение.');
+    }
+    if (replaceLast) {
+      await prefs.setString(_lastCheckKey, jsonEncode(protocol.toJson()));
+      lastCheck.value = protocol;
+    }
+    checks.value = next;
   }
 
   static Future<void> clearScope({
