@@ -2287,6 +2287,7 @@ class _CompareScreenState extends State<CompareScreen> {
         replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
     final protocol = CheckProtocol(
       id: protocolId,
+      revision: replacingCurrent ? (_currentProtocol?.revision ?? 1) + 1 : 1,
       executorName: widget.executorName,
       sampleKey: replacingCurrent
           ? _currentProtocol?.sampleKey ?? ''
@@ -6014,6 +6015,7 @@ class _CompareScreenState extends State<CompareScreen> {
         final at = DateTime.now();
         final updated = CheckProtocol.fromJson({
           ...original.toJson(),
+          'revision': original.revision + 1,
           'inspectionDecision': approve ? 'approved' : 'blocked',
           'inspectionDecisionNote': note.trim(),
           'inspectionDecisionAt': at.toIso8601String(),

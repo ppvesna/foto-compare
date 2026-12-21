@@ -501,6 +501,7 @@ class _MainShellState extends State<MainShell> {
         ? null
         : GoogleDriveCloudStorage(
             clientId: AppConfig.googleOAuthClientId,
+            ownerUserId: currentUser.id,
           );
     final storageScope = _storageScopeFor(effectiveAccess, currentUser?.id);
     final storageSettings = await StorageSettingsService.load(

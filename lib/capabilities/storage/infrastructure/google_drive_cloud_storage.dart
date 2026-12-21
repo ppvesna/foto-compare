@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../domain/cloud_storage.dart';
 import '../domain/storage_settings.dart';
@@ -61,6 +62,11 @@ class GoogleDriveCloudStorage implements CloudStorage {
 
   final GoogleDriveAuthorization authorization;
   final http.Client _http;
+  final String? ownerUserId;
+  String? _verifiedToken;
+  String? _verifiedAccount;
+  String? get _bindingKey =>
+      ownerUserId == null ? null : 'google_drive.account.$ownerUserId';
 
   String? _rootFolderId;
   String? _accountLabel;
@@ -69,9 +75,14 @@ class GoogleDriveCloudStorage implements CloudStorage {
     required String clientId,
     GoogleDriveAuthorization? authorization,
     http.Client? httpClient,
+    this.ownerUserId,
   })  : authorization =
             authorization ?? GoogleSignInDriveAuthorization(clientId),
-        _http = httpClient ?? http.Client();
+        _http = httpClient ?? http.Client() {
+    if (ownerUserId == null && authorization == null) {
+      throw ArgumentError('Для Google Drive требуется пользователь Trimatrix.');
+    }
+  }
 
   bool get configured => authorization.configured;
 
@@ -86,8 +97,15 @@ class GoogleDriveCloudStorage implements CloudStorage {
 
   @override
   Future<void> disconnect() async {
+    final key = _bindingKey;
+    if (key != null &&
+        !await (await SharedPreferences.getInstance()).remove(key)) {
+      throw StateError('Не удалось сохранить отключение Google Drive.');
+    }
     _rootFolderId = null;
     _accountLabel = null;
+    _verifiedToken = null;
+    _verifiedAccount = null;
     await authorization.disconnect();
   }
 
@@ -181,6 +199,7 @@ class GoogleDriveCloudStorage implements CloudStorage {
   }
 
   Future<CloudConnection> _probe({required bool promptIfNecessary}) async {
+    if (promptIfNecessary) _rootFolderId = null;
     if (!configured) {
       return const CloudConnection(
         state: CloudConnectionState.error,
@@ -203,7 +222,32 @@ class GoogleDriveCloudStorage implements CloudStorage {
       _requireSuccess(response, operation: 'проверка Google Drive');
       final data = jsonDecode(response.body) as Map<String, dynamic>;
       final user = Map<String, dynamic>.from(data['user'] as Map? ?? const {});
-      _accountLabel = (user['emailAddress'] as String?)?.trim();
+      final email = (user['emailAddress'] as String?)?.trim().toLowerCase();
+      final key = _bindingKey;
+      if (key != null) {
+        if (email == null || email.isEmpty) {
+          throw StateError('Google Drive не вернул аккаунт диска.');
+        }
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.reload();
+        if (promptIfNecessary) {
+          if (!await prefs.setString(key, email)) {
+            throw StateError('Не удалось сохранить подключение Google Drive.');
+          }
+        } else {
+          final expected = prefs.getString(key);
+          if (expected == null) return CloudConnection.disconnected;
+          if (expected != email) {
+            throw StateError(
+                'Google-аккаунт изменился. Подключите выбранный диск заново.');
+          }
+        }
+        if (_verifiedAccount != email) _rootFolderId = null;
+        _verifiedAccount = email;
+        _verifiedToken = headers['Authorization'] ?? headers['authorization'];
+      }
+      if (_accountLabel?.toLowerCase() != email) _rootFolderId = null;
+      _accountLabel = email;
       if (_accountLabel?.isEmpty ?? true) {
         _accountLabel = (user['displayName'] as String?)?.trim();
       }
@@ -223,10 +267,44 @@ class GoogleDriveCloudStorage implements CloudStorage {
   Future<Map<String, String>> _requireHeaders() async {
     final headers = await authorization.headers(promptIfNecessary: false);
     if (headers == null) {
-      throw StateError('Google Drive is not connected');
+      throw StateError(
+          'Подключение Google Drive истекло. Откройте настройки хранения и подключите диск заново.');
+    }
+    final key = _bindingKey;
+    if (key != null) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final expected = prefs.getString(key);
+      if (expected == null) {
+        throw StateError(
+            'Подключите Google Drive для этого пользователя Trimatrix в настройках хранения.');
+      }
+      final token = headers['Authorization'] ?? headers['authorization'];
+      if (token != _verifiedToken || expected != _verifiedAccount) {
+        final response = await _http.get(
+            Uri.https(
+                _apiHost, '/drive/v3/about', {'fields': 'user(emailAddress)'}),
+            headers: headers);
+        _requireSuccess(response, operation: 'проверка аккаунта диска');
+        final email = ((jsonDecode(response.body)['user']
+                as Map?)?['emailAddress'] as String?)
+            ?.trim()
+            .toLowerCase();
+        if (email != expected) {
+          _rootFolderId = null;
+          _verifiedToken = null;
+          throw StateError(
+              'Google-аккаунт изменился. Подключите выбранный диск заново.');
+        }
+        if (_verifiedAccount != email) _rootFolderId = null;
+        _verifiedAccount = email;
+        _verifiedToken = token;
+      }
     }
     return headers;
   }
+
+  Future<Map<String, String>> authorizedHeaders() => _requireHeaders();
 
   Future<String> _ensureRootFolder(Map<String, String> headers) async {
     final cached = _rootFolderId;

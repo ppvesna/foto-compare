@@ -20,6 +20,7 @@
 - [`product/PLANS.md`](product/PLANS.md) — согласованная схема «Старт / Pro / Enterprise», группа Pro и учёт AI-запросов.
 - [`product/STORAGE.md`](product/STORAGE.md) — личный облачный архив, временные локальные копии, ZIP, архивирование и повторные проверки Pro.
 - [`REVIEW_HANDOFF.md`](REVIEW_HANDOFF.md) — точка входа для ревью ДОТ: состав сохранения, приоритеты, проверки и живые ограничения.
+- [`DOT_REVIEW_PROMPT.md`](DOT_REVIEW_PROMPT.md) — готовое задание ДОТ на независимое ревью.
 
 - [`../PLAN_NEXT_STAGE.md`](../PLAN_NEXT_STAGE.md) — ближайший законченный этап.
 - [`testing/Chat_Roles_Test_Matrix.local.md`](testing/Chat_Roles_Test_Matrix.local.md)

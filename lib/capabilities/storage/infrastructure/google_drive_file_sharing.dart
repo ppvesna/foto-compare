@@ -31,12 +31,7 @@ class GoogleDriveFileSharing implements CloudFileSharing {
         !storage.configured) {
       throw StateError('Подключите своё облако в «Настройки → Хранение».');
     }
-    final headers =
-        await storage.authorization.headers(promptIfNecessary: false);
-    if (headers == null) {
-      throw StateError(
-          'Подключение Google Drive истекло. Откройте «Настройки → Хранение» и подключитесь снова.');
-    }
+    final headers = await storage.authorizedHeaders();
     return headers;
   }
 

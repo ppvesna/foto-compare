@@ -51,6 +51,7 @@ void main() {
     expect((await PersonalProtocolCache.reference(p))!.length, image.length);
     final updated = CheckProtocol.fromJson({
       ...p.toJson(),
+      'revision': 2,
       'aiReport': const AiAnalysis(
           verdict: 'OK',
           score: 91,

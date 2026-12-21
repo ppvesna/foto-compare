@@ -47,6 +47,7 @@ void main() {
 
     final approved = CheckProtocol.fromJson({
       ...protocol.toJson(),
+      'revision': 2,
       'inspectionDecision': 'approved',
       'inspectionDecisionAt': DateTime.utc(2026, 12, 19).toIso8601String(),
     });
@@ -57,6 +58,22 @@ void main() {
     expect(updated.referenceAssetId, records.single.referenceAssetId);
     expect(updated.sampleAssetId, records.single.sampleAssetId);
     expect(await repository.loadPreview(updated), isNotEmpty);
+    await expectLater(repository.saveProtocol(protocol), throwsStateError);
+    expect(
+        (await repository.listAccessibleProtocols())
+            .single
+            .protocol
+            .inspectionDecision,
+        'approved');
+    await expectLater(
+        repository.saveProtocol(CheckProtocol.fromJson(
+            {...approved.toJson(), 'inspectionDecision': 'blocked'})),
+        throwsStateError);
+    await expectLater(
+        repository.saveProtocol(
+            CheckProtocol.fromJson({...approved.toJson(), 'revision': 3}),
+            sampleImage: Uint8List.fromList([9])),
+        throwsStateError);
 
     await expectLater(
         repository.saveProtocol(CheckProtocol.fromJson({

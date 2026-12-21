@@ -4,9 +4,80 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:photo_compare/capabilities/storage/storage.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('real OAuth adapter requires a Trimatrix owner', () {
+    expect(
+        () => GoogleDriveCloudStorage(clientId: 'test'), throwsArgumentError);
+  });
+  test(
+      'Drive account is explicitly bound per Trimatrix user and cached folders reset on change',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    var email = 'a@example.invalid';
+    final uploadedParents = <String>[];
+    final authorization = _FakeGoogleDriveAuthorization();
+    final client = MockClient((request) async {
+      if (request.url.path == '/drive/v3/about') {
+        return http.Response(
+            jsonEncode({
+              'user': {'emailAddress': email}
+            }),
+            200);
+      }
+      if (request.url.path == '/drive/v3/files' && request.method == 'GET') {
+        return http.Response(
+            jsonEncode({
+              'files': request.url.queryParameters['q']!.contains('mimeType')
+                  ? [
+                      {'id': 'root-$email'}
+                    ]
+                  : []
+            }),
+            200);
+      }
+      if (request.url.path == '/upload/drive/v3/files') {
+        final metadata = jsonDecode(utf8
+            .decode(request.bodyBytes)
+            .split('\r\n\r\n')[1]
+            .split('\r\n--')[0]) as Map;
+        uploadedParents.add((metadata['parents'] as List).single as String);
+        return http.Response('{"id":"image"}', 200);
+      }
+      return http.Response('Unexpected request', 500);
+    });
+    GoogleDriveCloudStorage storage(String user) => GoogleDriveCloudStorage(
+        clientId: 'test',
+        ownerUserId: user,
+        authorization: authorization,
+        httpClient: client);
+    final a = storage('trimatrix-a');
+    final b = storage('trimatrix-b');
+    final image = CloudAssetUpload(
+        id: 'image',
+        name: 'image.jpg',
+        mimeType: 'image/jpeg',
+        bytes: Uint8List.fromList([1]));
+    await expectLater(a.authorizedHeaders(), throwsStateError);
+    expect((await a.connect()).state, CloudConnectionState.connected);
+    expect((await b.connection()).state, CloudConnectionState.disconnected);
+    await expectLater(b.authorizedHeaders(), throwsStateError);
+    await a.upload(image);
+    expect(uploadedParents, ['root-a@example.invalid']);
+    email = 'b@example.invalid';
+    authorization.token = 'token-b';
+    await expectLater(a.upload(image), throwsStateError);
+    expect(uploadedParents, hasLength(1));
+    expect((await a.connection()).state, CloudConnectionState.error);
+    expect((await a.connect()).state, CloudConnectionState.connected);
+    await a.upload(image);
+    expect(uploadedParents.last, 'root-b@example.invalid');
+    expect(await storage('trimatrix-a').authorizedHeaders(), isNotEmpty);
+    await expectLater(b.authorizedHeaders(), throwsStateError);
+  });
   test('Google Drive adapter connects and keeps assets in Trimatrix folder',
       () async {
     var folderCreated = false;
@@ -186,6 +257,7 @@ class _FakeGoogleDriveAuthorization implements GoogleDriveAuthorization {
   @override
   final bool configured;
   bool disconnected = false;
+  String token = 'test-token';
 
   _FakeGoogleDriveAuthorization({this.configured = true});
 
@@ -197,6 +269,6 @@ class _FakeGoogleDriveAuthorization implements GoogleDriveAuthorization {
     required bool promptIfNecessary,
   }) async {
     if (!configured || disconnected) return null;
-    return const {'Authorization': 'Bearer test-token'};
+    return {'Authorization': 'Bearer $token'};
   }
 }

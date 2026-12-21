@@ -17,12 +17,32 @@ class GoogleDriveProtocolCloudRepository
       .encode(sha256.convert(utf8.encode(_assetId(value))).bytes)
       .replaceAll('=', '');
 
+  Object? _ordered(Object? value) {
+    if (value is Map) {
+      final keys = value.keys.map((k) => k.toString()).toList()..sort();
+      return {for (final key in keys) key: _ordered(value[key])};
+    }
+    if (value is List) return value.map(_ordered).toList();
+    return value;
+  }
+
+  String _payload(CheckProtocol p) =>
+      jsonEncode(_ordered({...p.toJson(), 'archived': false}));
+
   final CloudStorage storage;
   final String ownerUserId;
 
   static final Map<String, Future<void>> _queues = {};
   Future<void> get _pendingSave => _queues[ownerUserId] ?? Future<void>.value();
-  set _pendingSave(Future<void> value) => _queues[ownerUserId] = value;
+  set _pendingSave(Future<void> value) {
+    _queues[ownerUserId] = value;
+    void release() {
+      if (identical(_queues[ownerUserId], value)) _queues.remove(ownerUserId);
+    }
+
+    value.then<void>((_) => release(),
+        onError: (Object _, StackTrace __) => release());
+  }
 
   GoogleDriveProtocolCloudRepository({
     required this.storage,
@@ -63,6 +83,32 @@ class GoogleDriveProtocolCloudRepository
     final previous = records
         .where((record) => (record['protocol'] as Map?)?['id'] == protocol.id)
         .firstOrNull;
+    if (previous != null) {
+      final current = CheckProtocol.fromJson(
+          Map<String, dynamic>.from(previous['protocol'] as Map));
+      if (protocol.revision < current.revision ||
+          (protocol.revision == current.revision &&
+              _payload(protocol) != _payload(current))) {
+        throw StateError(
+            'В облаке уже есть другая версия проверки. Обновите список перед изменением; локальная копия сохранена.');
+      }
+    }
+    final referenceDigest = referenceImage == null
+        ? null
+        : sha256.convert(referenceImage).toString();
+    final sampleDigest =
+        sampleImage == null ? null : sha256.convert(sampleImage).toString();
+    for (final entry in {
+      'referenceDigest': referenceDigest,
+      'sampleDigest': sampleDigest
+    }.entries) {
+      if (entry.value != null &&
+          previous?[entry.key] != null &&
+          entry.value != previous![entry.key]) {
+        throw StateError(
+            'Исходник этой попытки уже сохранён. Для нового изображения выполните повторную проверку.');
+      }
+    }
     protocol = CheckProtocol.fromJson({
       ...protocol.toJson(),
       'archived': archivedOverride ??
@@ -71,7 +117,7 @@ class GoogleDriveProtocolCloudRepository
     });
     final referenceKey = referenceImage == null
         ? ((previous?['referenceFolderKey'] as String?) ?? protocol.referenceId)
-        : '${protocol.referenceId}-${sha256.convert(referenceImage)}';
+        : '${protocol.referenceId}-$referenceDigest';
     final referenceFolders = [
       const CloudAssetFolder('references-v1', 'Эталоны'),
       CloudAssetFolder(_token('reference/$referenceKey'),
@@ -139,6 +185,8 @@ class GoogleDriveProtocolCloudRepository
       'ownerUserId': ownerUserId,
       'referenceFolderKey': referenceKey,
       'savedAt': DateTime.now().toUtc().toIso8601String(),
+      'referenceDigest': referenceDigest ?? previous?['referenceDigest'],
+      'sampleDigest': sampleDigest ?? previous?['sampleDigest'],
       'previewAssetId': previewAssetId ?? previous?['previewAssetId'],
       'referenceAssetId': referenceAssetId ?? previous?['referenceAssetId'],
       'sampleAssetId': sampleAssetId ?? previous?['sampleAssetId'],

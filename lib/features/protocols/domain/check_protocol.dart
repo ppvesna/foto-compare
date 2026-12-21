@@ -44,6 +44,7 @@ class CheckProtocol {
   final String executorName;
   final bool localSummary;
   final String cloudLocation;
+  final int revision;
 
   const CheckProtocol({
     required this.id,
@@ -87,10 +88,12 @@ class CheckProtocol {
     this.executorName = '',
     this.localSummary = false,
     this.cloudLocation = '',
+    this.revision = 1,
   });
 
   factory CheckProtocol.fromJson(Map<String, dynamic> json) => CheckProtocol(
         id: json['id'] as String,
+        revision: (json['revision'] as num?)?.toInt() ?? 1,
         attemptNumber: (json['attemptNumber'] as num?)?.toInt() ?? 1,
         sampleKey: json['sampleKey'] as String? ?? '',
         archived: json['archived'] == true,
@@ -165,6 +168,7 @@ class CheckProtocol {
 
   Map<String, dynamic> toJson() => {
         'id': id,
+        'revision': revision,
         'attemptNumber': attemptNumber,
         'sampleKey': sampleKey,
         'archived': archived,

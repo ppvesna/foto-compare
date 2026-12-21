@@ -15,6 +15,12 @@ class PersonalProtocolCache {
         .catchError((Object _) {})
         .then((_) => action());
     _locks[_key(p)] = task;
+    void release() {
+      if (identical(_locks[_key(p)], task)) _locks.remove(_key(p));
+    }
+
+    task.then<void>((_) => release(),
+        onError: (Object _, StackTrace __) => release());
     return task;
   }
 
@@ -35,6 +41,7 @@ class PersonalProtocolCache {
   static CheckProtocol summary(CheckProtocol p, {bool uploaded = true}) =>
       CheckProtocol(
         id: p.id,
+        revision: p.revision,
         createdAt: p.createdAt,
         ownerUserId: p.ownerUserId,
         organizationId: '',
