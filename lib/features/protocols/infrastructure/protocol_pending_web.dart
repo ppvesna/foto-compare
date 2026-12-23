@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 
@@ -71,6 +72,53 @@ Future<void> write(String key, String? value) async {
       store.put(value.toJS, key.toJS);
     }
     await done.future;
+  } finally {
+    db.close();
+  }
+}
+
+/// Compare and delete within one readwrite transaction. Another tab's write
+/// cannot be committed between the comparison and the delete request.
+Future<bool> deleteIfProtocolMatches(
+    String key, String expectedProtocol) async {
+  final expected = jsonDecode(expectedProtocol) as Map;
+  final db = await _open();
+  try {
+    final done = Completer<bool>();
+    final transaction = db.transaction('checks'.toJS, 'readwrite');
+    var matched = false;
+    Object? failure;
+    transaction.oncomplete = ((web.Event _) {
+      if (!done.isCompleted) done.complete(matched);
+    }).toJS;
+    void failed(web.Event _) {
+      if (!done.isCompleted) {
+        done.completeError(failure ??
+            StateError('Не удалось подтвердить локальную проверку.'));
+      }
+    }
+
+    transaction.onabort = failed.toJS;
+    transaction.onerror = failed.toJS;
+    final store = transaction.objectStore('checks');
+    final request = store.get(key.toJS);
+    request.onsuccess = ((web.Event _) {
+      try {
+        final raw = (request.result as JSString?)?.toDart;
+        if (raw == null) return;
+        final protocol = (jsonDecode(raw) as Map)['protocol'] as Map;
+        if ((protocol['revision'] ?? 1) == (expected['revision'] ?? 1) &&
+            jsonEncode(protocol) == expectedProtocol) {
+          // No await here: get + version check + delete share this transaction.
+          store.delete(key.toJS);
+          matched = true;
+        }
+      } catch (e) {
+        failure = e;
+        transaction.abort();
+      }
+    }).toJS;
+    return await done.future;
   } finally {
     db.close();
   }

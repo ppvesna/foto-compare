@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 import 'package:path_provider/path_provider.dart';
 
 Future<File> _file(String key) async {
@@ -22,4 +23,16 @@ Future<void> write(String key, String? value) async {
   final temporary = File('${file.path}.tmp');
   await temporary.writeAsString(value, flush: true);
   await temporary.rename(file.path);
+}
+
+// Native calls remain protected by PersonalProtocolCache's existing local lock.
+Future<bool> deleteIfProtocolMatches(
+    String key, String expectedProtocol) async {
+  final raw = await read(key);
+  if (raw == null ||
+      jsonEncode((jsonDecode(raw) as Map)['protocol']) != expectedProtocol) {
+    return false;
+  }
+  await write(key, null);
+  return true;
 }

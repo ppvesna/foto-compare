@@ -101,7 +101,20 @@ class PersonalProtocolCache {
             jsonEncode(jsonDecode(raw)['protocol']) ==
                 jsonEncode(protocol.toJson())) {
           await CheckHistoryService.updateProtocol(summary(protocol));
-          await pending.write(_key(protocol), null);
+          final deleted = await pending.deleteIfProtocolMatches(
+              _key(protocol), jsonEncode(protocol.toJson()));
+          if (!deleted) {
+            // A different tab may have saved a newer report while the history
+            // write was awaiting persistence. Keep its queue and restore a
+            // pending index so load/hydrate can offer it for resend after reload.
+            final latest = await pending.read(_key(protocol));
+            if (latest != null) {
+              final newer = CheckProtocol.fromJson(Map<String, dynamic>.from(
+                  (jsonDecode(latest) as Map)['protocol'] as Map));
+              await CheckHistoryService.updateProtocol(
+                  summary(newer, uploaded: false));
+            }
+          }
         }
       });
 
