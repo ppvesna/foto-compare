@@ -615,8 +615,16 @@ class _CompareScreenState extends State<CompareScreen> {
     });
   }
 
+  late final _references = ReferenceStorage(
+      ownerUserId: widget.historyOwnerId,
+      organizationId: widget.organizationAccess.organizationId);
+
+  late final _layoutStorage = LayoutProfileStorage(
+      ownerUserId: widget.historyOwnerId,
+      organizationId: widget.organizationAccess.organizationId);
+
   Future<void> _loadSavedReference() async {
-    var refs = await ReferenceStorage.loadProfiles();
+    var refs = await _references.loadProfiles();
     SavedReferenceProfile? active;
     final organizationId = widget.organizationAccess.organizationId;
     final jobId = _cloudJobId;
@@ -633,19 +641,17 @@ class _CompareScreenState extends State<CompareScreen> {
             loadedFromCloud = true;
             active = cloudReference;
             try {
-              active = await ReferenceStorage.saveProfile(
+              active = await _references.saveProfile(
                 id: cloudReference.id,
                 bytes: cloudReference.bytes,
                 label: cloudReference.label,
                 layoutProfile: cloudReference.layoutProfile,
               );
-              await ReferenceStorage.bindToJob(
+              await _references.bindToJob(
                 jobId: jobId,
                 referenceId: active.id,
               );
-              refs = List<SavedReferenceProfile>.from(
-                ReferenceStorage.profiles.value,
-              );
+              refs = await _references.loadProfiles();
             } catch (error, stackTrace) {
               debugPrint(
                 'Job reference local cache failed: $error\n$stackTrace',
@@ -660,11 +666,11 @@ class _CompareScreenState extends State<CompareScreen> {
           // The device cache keeps an assigned reference usable offline.
         }
       }
-      active ??= await ReferenceStorage.loadForJob(jobId);
+      active ??= await _references.loadForJob(jobId);
       active ??= _referenceFromExistingJobHistory(refs, jobId);
       if (active != null) {
         try {
-          await ReferenceStorage.bindToJob(
+          await _references.bindToJob(
             jobId: jobId,
             referenceId: active.id,
           );
@@ -733,7 +739,7 @@ class _CompareScreenState extends State<CompareScreen> {
         reference: reference,
       );
       try {
-        await ReferenceStorage.bindToJob(
+        await _references.bindToJob(
           jobId: jobId,
           referenceId: reference.id,
         );
@@ -742,7 +748,7 @@ class _CompareScreenState extends State<CompareScreen> {
       }
       return;
     }
-    await ReferenceStorage.bindToJob(
+    await _references.bindToJob(
       jobId: jobId,
       referenceId: reference.id,
     );
@@ -755,7 +761,7 @@ class _CompareScreenState extends State<CompareScreen> {
     bool resetSample = false,
   }) async {
     try {
-      if (!_isRepeatingSample) await ReferenceStorage.setActive(item.id);
+      if (!_isRepeatingSample) await _references.setActive(item.id);
     } catch (error, stackTrace) {
       debugPrint('Reference active cache failed: $error\n$stackTrace');
     }
@@ -1054,7 +1060,7 @@ class _CompareScreenState extends State<CompareScreen> {
       alignment: null,
       createdAt: _layoutProfile?.createdAt ?? DateTime.now(),
     );
-    if (!_isRepeatingSample) await LayoutProfileStorage.save(profile);
+    if (!_isRepeatingSample) await _layoutStorage.save(profile);
     if (!mounted) return false;
     setState(() {
       _layoutProfile = profile;
@@ -1204,7 +1210,7 @@ class _CompareScreenState extends State<CompareScreen> {
         ),
         createdAt: _layoutProfile?.createdAt ?? DateTime.now(),
       );
-      if (!_isRepeatingSample) await LayoutProfileStorage.save(profile);
+      if (!_isRepeatingSample) await _layoutStorage.save(profile);
       if (!mounted) return;
       setState(() {
         _layoutProfile = profile;
@@ -2351,6 +2357,12 @@ class _CompareScreenState extends State<CompareScreen> {
       inspectionDecisionAt: _inspectionDecisionAt,
       stages: _checkProtocolStages(r),
     );
+    final refImage = _refImg;
+    final cmpImage = _cmpImg;
+    final uploadedReference = _savedReferences
+        .where(
+            (r) => r.id == protocol.referenceId && identical(r.bytes, refImage))
+        .firstOrNull;
     if (!mounted) return;
     if (!replacingCurrent && widget.checkUsageService != null) {
       await widget.checkUsageService!.recordCompletedCheck(
@@ -2389,7 +2401,7 @@ class _CompareScreenState extends State<CompareScreen> {
       if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
         cloudManaged = true;
         await PersonalProtocolCache.retain(protocol,
-            reference: _refImg, sample: _cmpImg, preview: r.diffL3);
+            reference: refImage, sample: cmpImage, preview: r.diffL3);
       }
     }
     await CheckHistoryService.saveLast(
@@ -2397,12 +2409,11 @@ class _CompareScreenState extends State<CompareScreen> {
             ? PersonalProtocolCache.summary(protocol, uploaded: false)
             : protocol,
         retainAll: widget.protocolCloudRepository is PersonalProtocolArchive);
-    final refImage = _refImg;
-    final cmpImage = _cmpImg;
     _cloudProtocolSyncQueue =
         _cloudProtocolSyncQueue.catchError((Object _) {}).then(
-              (_) =>
-                  _syncProtocolToCloud(protocol, r.diffL3, refImage, cmpImage),
+              (_) => _syncProtocolToCloud(
+                  protocol, r.diffL3, refImage, cmpImage,
+                  uploadedReference: uploadedReference),
             );
     unawaited(_cloudProtocolSyncQueue);
     if (mounted) {
@@ -2418,12 +2429,9 @@ class _CompareScreenState extends State<CompareScreen> {
     }
   }
 
-  Future<void> _syncProtocolToCloud(
-    CheckProtocol protocol,
-    Uint8List? differenceMap,
-    Uint8List? refImage,
-    Uint8List? cmpImage,
-  ) async {
+  Future<void> _syncProtocolToCloud(CheckProtocol protocol,
+      Uint8List? differenceMap, Uint8List? refImage, Uint8List? cmpImage,
+      {SavedReferenceProfile? uploadedReference}) async {
     if (mounted) setState(() => _cloudSaveState[protocol.id] = 'На устройстве');
     try {
       final repository = widget.protocolCloudRepository;
@@ -2457,14 +2465,8 @@ class _CompareScreenState extends State<CompareScreen> {
           settings.primaryLocation == AssetStorageLocation.googleDrive) {
         try {
           await PersonalProtocolCache.confirmed(protocol);
-          if (settings.syncOriginals &&
-              refImage != null &&
-              protocol.referenceId.isNotEmpty &&
-              !CheckHistoryService.checks.value.any((p) =>
-                  p.referenceId == protocol.referenceId &&
-                  (p.ownerUserId != protocol.ownerUserId ||
-                      p.organizationId.isNotEmpty))) {
-            await ReferenceStorage.releaseUnboundCopy(protocol.referenceId);
+          if (settings.syncOriginals && uploadedReference != null) {
+            await _references.releaseUnboundCopy(uploadedReference);
           }
         } catch (e) {
           debugPrint('Cloud saved; local cleanup deferred: $e');
@@ -2974,7 +2976,7 @@ class _CompareScreenState extends State<CompareScreen> {
         await _assignReferenceToCurrentJob(candidate);
         saved = candidate;
         try {
-          saved = await ReferenceStorage.saveProfile(
+          saved = await _references.saveProfile(
             id: candidate.id,
             bytes: candidate.bytes,
             label: candidate.label,
@@ -2984,7 +2986,7 @@ class _CompareScreenState extends State<CompareScreen> {
           debugPrint('Reference local cache failed: $error\n$stackTrace');
         }
       } else {
-        saved = await ReferenceStorage.saveProfile(
+        saved = await _references.saveProfile(
           id: candidate.id,
           bytes: candidate.bytes,
           label: candidate.label,
@@ -5700,7 +5702,7 @@ class _CompareScreenState extends State<CompareScreen> {
         reference = await PersonalProtocolCache.reference(entry.protocol!);
       }
       if (reference == null && organizationId == null) {
-        final saved = (await ReferenceStorage.loadProfiles())
+        final saved = (await _references.loadProfiles())
             .where((r) => r.id == entry.protocol?.referenceId)
             .firstOrNull;
         reference = saved?.bytes;

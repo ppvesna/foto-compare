@@ -8,21 +8,24 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  final store = ReferenceStorage(ownerUserId: 'owner');
   setUp(() {
     SharedPreferences.setMockInitialValues({});
-    ReferenceStorage.profiles.value = const [];
   });
 
-  test('loads an active reference and legacy layout profile JSON', () async {
+  test('keeps ownerless records separate and preserves their layout JSON',
+      () async {
     SharedPreferences.setMockInitialValues({
       'reference_profiles_v2': jsonEncode([_legacyReferenceJson()]),
       'reference_profiles_active_id_v2': 'reference-1',
     });
 
-    final reference = await ReferenceStorage.loadActiveProfile();
+    expect(await store.loadActiveProfile(), isNull);
+    final prefs = await SharedPreferences.getInstance();
+    final reference = SavedReferenceProfile.fromJson(
+        jsonDecode(prefs.getString('reference_profiles_v2')!)[0]);
 
-    expect(reference, isNotNull);
-    expect(reference!.id, 'reference-1');
+    expect(reference.id, 'reference-1');
     expect(reference.label, 'Эталон 1');
     expect(reference.bytes, [1, 2, 3, 4]);
     expect(reference.layoutProfile?.refAnchors.first.id, 'pt_0');
@@ -33,20 +36,45 @@ void main() {
     expect(reference.layoutProfile?.heightMm, 80.0);
   });
 
+  test(
+      'same reference and job ids remain separate across accounts and workspaces',
+      () async {
+    final scopes = [
+      store,
+      ReferenceStorage(ownerUserId: 'guest'),
+      ReferenceStorage(ownerUserId: 'other'),
+      ReferenceStorage(ownerUserId: 'owner', organizationId: 'org'),
+      ReferenceStorage(ownerUserId: 'other', organizationId: 'org'),
+      ReferenceStorage(ownerUserId: 'owner', organizationId: 'org2'),
+    ];
+    for (final (i, scope) in scopes.indexed) {
+      expect(await scope.loadProfiles(), isEmpty);
+      expect(await scope.loadForJob('job'), isNull);
+      await scope.saveProfile(
+          bytes: Uint8List.fromList([i]), label: 'ref', id: 'same');
+      await scope.bindToJob(jobId: 'job', referenceId: 'same');
+    }
+    await store.clear();
+    for (final (i, scope) in scopes.indexed.skip(1)) {
+      expect((await scope.loadActiveProfile())?.bytes, [i]);
+      expect((await scope.loadForJob('job'))?.bytes, [i]);
+    }
+  });
+
   test('saving the same reference id updates instead of duplicating it',
       () async {
-    await ReferenceStorage.saveProfile(
+    await store.saveProfile(
       id: 'reference-1',
       bytes: Uint8List.fromList([1, 2, 3]),
       label: 'Первый',
     );
-    await ReferenceStorage.saveProfile(
+    await store.saveProfile(
       id: 'reference-1',
       bytes: Uint8List.fromList([4, 5, 6]),
       label: 'Обновлённый',
     );
 
-    final references = await ReferenceStorage.loadProfiles();
+    final references = await store.loadProfiles();
 
     expect(references, hasLength(1));
     expect(references.single.label, 'Обновлённый');
@@ -55,59 +83,57 @@ void main() {
 
   test('cloud cleanup keeps references assigned to organization jobs',
       () async {
-    await ReferenceStorage.saveProfile(
+    final bound = await store.saveProfile(
         id: 'bound', bytes: Uint8List.fromList([1]), label: 'Assigned');
-    await ReferenceStorage.saveProfile(
+    final personal = await store.saveProfile(
         id: 'personal', bytes: Uint8List.fromList([2]), label: 'Personal');
-    await ReferenceStorage.bindToJob(
-        jobId: 'organization-job', referenceId: 'bound');
-    await ReferenceStorage.releaseUnboundCopy('bound');
-    await ReferenceStorage.releaseUnboundCopy('personal');
-    expect((await ReferenceStorage.loadProfiles()).single.id, 'bound');
-    expect(
-        (await ReferenceStorage.loadForJob('organization-job'))?.id, 'bound');
+    await store.bindToJob(jobId: 'organization-job', referenceId: 'bound');
+    await store.releaseUnboundCopy(bound);
+    await store.releaseUnboundCopy(personal);
+    expect((await store.loadProfiles()).single.id, 'bound');
+    expect((await store.loadForJob('organization-job'))?.id, 'bound');
   });
 
   test('keeps a separate saved reference binding for each job', () async {
-    await ReferenceStorage.saveProfile(
+    await store.saveProfile(
       id: 'reference-1',
       bytes: Uint8List.fromList([1]),
       label: 'Эталон 1',
     );
-    await ReferenceStorage.saveProfile(
+    await store.saveProfile(
       id: 'reference-2',
       bytes: Uint8List.fromList([2]),
       label: 'Эталон 2',
     );
 
-    await ReferenceStorage.bindToJob(
+    await store.bindToJob(
       jobId: 'job-1',
       referenceId: 'reference-1',
     );
-    await ReferenceStorage.bindToJob(
+    await store.bindToJob(
       jobId: 'job-2',
       referenceId: 'reference-2',
     );
 
-    expect((await ReferenceStorage.loadForJob('job-1'))?.id, 'reference-1');
-    expect((await ReferenceStorage.loadForJob('job-2'))?.id, 'reference-2');
-    expect(await ReferenceStorage.loadForJob('job-3'), isNull);
+    expect((await store.loadForJob('job-1'))?.id, 'reference-1');
+    expect((await store.loadForJob('job-2'))?.id, 'reference-2');
+    expect(await store.loadForJob('job-3'), isNull);
   });
 
   test('deleting a reference removes its job binding', () async {
-    await ReferenceStorage.saveProfile(
+    await store.saveProfile(
       id: 'reference-1',
       bytes: Uint8List.fromList([1]),
       label: 'Эталон 1',
     );
-    await ReferenceStorage.bindToJob(
+    await store.bindToJob(
       jobId: 'job-1',
       referenceId: 'reference-1',
     );
 
-    await ReferenceStorage.delete('reference-1');
+    await store.delete('reference-1');
 
-    expect(await ReferenceStorage.loadForJob('job-1'), isNull);
+    expect(await store.loadForJob('job-1'), isNull);
   });
 }
 

@@ -8,161 +8,130 @@ import 'reference_preferences_native.dart'
 import '../domain/layout_profile.dart';
 import '../domain/saved_reference.dart';
 
+/// Each workspace has its own persisted list, active selection and job bindings.
+/// Old unscoped records have no reliable owner and remain in their original keys.
 class ReferenceStorage {
-  static const _profilesKey = 'reference_profiles_v2';
-  static const _activeIdKey = 'reference_profiles_active_id_v2';
-  static const _jobBindingsKey = 'reference_profiles_job_bindings_v1';
+  ReferenceStorage({required String ownerUserId, String? organizationId})
+      : _key =
+            'references.scope.v1.${jsonEncode([ownerUserId, organizationId])}';
 
-  static final ValueNotifier<List<SavedReferenceProfile>> profiles =
-      ValueNotifier<List<SavedReferenceProfile>>(const []);
+  final String _key;
 
-  static Future<List<SavedReferenceProfile>> loadProfiles() async {
-    final raw = await persistence.readReferenceValue(_profilesKey);
-    if (raw == null || raw.isEmpty) {
-      profiles.value = const [];
-      return const [];
-    }
-    try {
-      final list = (jsonDecode(raw) as List)
-          .map((e) => SavedReferenceProfile.fromJson(
-                Map<String, dynamic>.from(e as Map),
-              ))
-          .toList()
-        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      profiles.value = list;
-      return list;
-    } catch (_) {
-      profiles.value = const [];
-      return const [];
-    }
-  }
+  Future<_References> _read() async =>
+      _References.decode(await persistence.readReferenceValue(_key));
 
-  static Future<void> save(
-    Uint8List bytes, {
-    String? label,
-    LayoutProfile? layoutProfile,
-  }) async {
-    await saveProfile(
-      bytes: bytes,
-      label: label ?? layoutProfile?.name ?? 'Эталон',
-      layoutProfile: layoutProfile,
-    );
-  }
+  Future<void> _update(bool Function(_References) change) =>
+      persistence.updateReferenceValue(_key, (raw) {
+        final state = _References.decode(raw);
+        return change(state) ? state.encode() : null;
+      });
 
-  static Future<SavedReferenceProfile> saveProfile({
+  Future<List<SavedReferenceProfile>> loadProfiles() async =>
+      (await _read()).items;
+
+  Future<SavedReferenceProfile> saveProfile({
     required Uint8List bytes,
     required String label,
     LayoutProfile? layoutProfile,
     String? id,
   }) async {
-    final all = await loadProfiles();
-    final resolvedId = id ??
-        layoutProfile?.id ??
-        DateTime.now().millisecondsSinceEpoch.toString();
+    final now = DateTime.now();
     final item = SavedReferenceProfile(
-      id: resolvedId,
+      id: id ?? layoutProfile?.id ?? now.microsecondsSinceEpoch.toString(),
       label: label.trim().isEmpty ? 'Эталон' : label.trim(),
       bytes: bytes,
       layoutProfile: layoutProfile,
-      createdAt: DateTime.now(),
+      createdAt: now,
     );
-    final next = [item, ...all.where((p) => p.id != resolvedId)];
-    await persistence.writeReferenceValues({
-      _profilesKey: jsonEncode(next.map((p) => p.toJson()).toList()),
-      _activeIdKey: item.id,
+    await _update((state) {
+      state.items.removeWhere((p) => p.id == item.id);
+      state.items.insert(0, item);
+      state.activeId = item.id;
+      return true;
     });
-    profiles.value = next;
     return item;
   }
 
-  static Future<void> setActive(String id) async {
-    await persistence.writeReferenceValues({_activeIdKey: id});
+  Future<void> setActive(String id) => _update((state) {
+        if (state.activeId == id || state.find(id) == null) return false;
+        state.activeId = id;
+        return true;
+      });
+
+  Future<SavedReferenceProfile?> loadActiveProfile() async {
+    final state = await _read();
+    return state.find(state.activeId) ?? state.items.firstOrNull;
   }
 
-  static Future<SavedReferenceProfile?> loadActiveProfile() async {
-    final all = await loadProfiles();
-    if (all.isEmpty) return null;
-    final id = await persistence.readReferenceValue(_activeIdKey);
-    return all.firstWhere(
-      (p) => p.id == id,
-      orElse: () => all.first,
+  Future<SavedReferenceProfile?> loadForJob(String jobId) async {
+    final state = await _read();
+    return state.find(state.bindings[jobId.trim()]);
+  }
+
+  Future<void> bindToJob(
+          {required String jobId, required String referenceId}) =>
+      _update((state) {
+        if (jobId.trim().isEmpty || referenceId.trim().isEmpty) return false;
+        if (state.bindings[jobId.trim()] == referenceId.trim()) return false;
+        state.bindings[jobId.trim()] = referenceId.trim();
+        return true;
+      });
+
+  Future<void> delete(String id) => _update((state) {
+        state.remove(id);
+        return true;
+      });
+
+  Future<void> clear() => persistence.updateReferenceValue(_key, (_) => '{}');
+
+  Future<void> releaseUnboundCopy(SavedReferenceProfile uploaded) =>
+      _update((state) {
+        final current = state.find(uploaded.id);
+        if (current == null ||
+            state.bindings.containsValue(uploaded.id) ||
+            current.createdAt != uploaded.createdAt ||
+            current.label != uploaded.label ||
+            !listEquals(current.bytes, uploaded.bytes) ||
+            jsonEncode(current.layoutProfile?.toJson()) !=
+                jsonEncode(uploaded.layoutProfile?.toJson())) {
+          return false;
+        }
+        state.remove(uploaded.id);
+        return true;
+      });
+}
+
+class _References {
+  _References(this.items, this.activeId, this.bindings);
+
+  final List<SavedReferenceProfile> items;
+  String? activeId;
+  final Map<String, String> bindings;
+
+  factory _References.decode(String? raw) {
+    final data = jsonDecode(raw ?? '{}') as Map;
+    return _References(
+      [
+        for (final item in data['items'] as List? ?? [])
+          SavedReferenceProfile.fromJson(item)
+      ],
+      data['activeId'] as String?,
+      Map<String, String>.from(data['bindings'] ?? {}),
     );
   }
 
-  static Future<SavedReferenceProfile?> loadForJob(String jobId) async {
-    final cleanJobId = jobId.trim();
-    if (cleanJobId.isEmpty) return null;
-    final bindings = _decodeJobBindings(
-        await persistence.readReferenceValue(_jobBindingsKey));
-    final referenceId = bindings[cleanJobId];
-    if (referenceId == null || referenceId.isEmpty) return null;
-    final all = await loadProfiles();
-    for (final item in all) {
-      if (item.id == referenceId) return item;
-    }
-    return null;
+  SavedReferenceProfile? find(String? id) =>
+      items.where((p) => p.id == id).firstOrNull;
+
+  void remove(String id) {
+    items.removeWhere((p) => p.id == id);
+    bindings.removeWhere((_, value) => value == id);
+    if (activeId == id) activeId = items.firstOrNull?.id;
   }
 
-  static Future<void> bindToJob({
-    required String jobId,
-    required String referenceId,
-  }) async {
-    final cleanJobId = jobId.trim();
-    final cleanReferenceId = referenceId.trim();
-    if (cleanJobId.isEmpty || cleanReferenceId.isEmpty) return;
-    final bindings = _decodeJobBindings(
-        await persistence.readReferenceValue(_jobBindingsKey));
-    bindings[cleanJobId] = cleanReferenceId;
-    await persistence
-        .writeReferenceValues({_jobBindingsKey: jsonEncode(bindings)});
-  }
-
-  static Future<Uint8List?> load() async => (await loadActiveProfile())?.bytes;
-
-  static Future<String?> loadLabel() async =>
-      (await loadActiveProfile())?.label;
-
-  static Future<LayoutProfile?> loadLayoutProfile() async =>
-      (await loadActiveProfile())?.layoutProfile;
-
-  static Future<void> delete(String id) async {
-    final next = (await loadProfiles()).where((p) => p.id != id).toList();
-    final activeId = await persistence.readReferenceValue(_activeIdKey);
-    final bindings = _decodeJobBindings(
-        await persistence.readReferenceValue(_jobBindingsKey));
-    bindings.removeWhere((_, referenceId) => referenceId == id);
-    await persistence.writeReferenceValues({
-      _profilesKey: jsonEncode(next.map((p) => p.toJson()).toList()),
-      if (activeId == id) _activeIdKey: next.isEmpty ? null : next.first.id,
-      _jobBindingsKey: jsonEncode(bindings),
-    });
-    profiles.value = next;
-  }
-
-  static Future<void> clear() async {
-    await persistence.writeReferenceValues(
-        {_profilesKey: null, _activeIdKey: null, _jobBindingsKey: null});
-    profiles.value = const [];
-  }
-
-  static Future<void> releaseUnboundCopy(String id) async {
-    final bindings = _decodeJobBindings(
-        await persistence.readReferenceValue(_jobBindingsKey));
-    if (bindings.containsValue(id)) return;
-    await delete(id);
-  }
-
-  static Future<bool> exists() async => (await loadProfiles()).isNotEmpty;
-
-  static Map<String, String> _decodeJobBindings(String? raw) {
-    if (raw == null || raw.isEmpty) return <String, String>{};
-    try {
-      final decoded = Map<String, dynamic>.from(jsonDecode(raw) as Map);
-      return decoded.map(
-        (jobId, referenceId) => MapEntry(jobId, referenceId.toString()),
-      );
-    } catch (_) {
-      return <String, String>{};
-    }
-  }
+  String encode() => jsonEncode({
+        'items': items.map((item) => item.toJson()).toList(),
+        'activeId': activeId,
+        'bindings': bindings,
+      });
 }

@@ -5,14 +5,18 @@ import 'package:path_provider/path_provider.dart';
 import '../domain/layout_profile.dart';
 
 class LayoutProfileStorage {
-  static const _fileName = 'layout_profiles.json';
+  LayoutProfileStorage({required String ownerUserId, String? organizationId})
+      : _scope = base64Url
+            .encode(utf8.encode(jsonEncode([ownerUserId, organizationId])));
 
-  static Future<File> _file() async {
+  final String _scope;
+
+  Future<File> _file() async {
     final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/$_fileName');
+    return File('${dir.path}/layout_profiles_$_scope.json');
   }
 
-  static Future<List<LayoutProfile>> loadAll() async {
+  Future<List<LayoutProfile>> loadAll() async {
     try {
       final f = await _file();
       if (!await f.exists()) return [];
@@ -27,7 +31,7 @@ class LayoutProfileStorage {
     }
   }
 
-  static Future<void> save(LayoutProfile profile) async {
+  Future<void> save(LayoutProfile profile) async {
     if (kIsWeb) return;
     final all = await loadAll();
     final idx = all.indexWhere((p) => p.id == profile.id);
@@ -40,7 +44,7 @@ class LayoutProfileStorage {
     await f.writeAsString(jsonEncode(all.map((p) => p.toJson()).toList()));
   }
 
-  static Future<void> delete(String id) async {
+  Future<void> delete(String id) async {
     if (kIsWeb) return;
     final all = await loadAll();
     all.removeWhere((p) => p.id == id);

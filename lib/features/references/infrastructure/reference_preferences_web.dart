@@ -131,18 +131,23 @@ Future<String?> readReferenceValue(String key) async {
   return value;
 }
 
-Future<void> writeReferenceValues(Map<String, String?> values) async {
+// A null result keeps the existing value. The comparison and update share
+// one transaction, including when another tab has the same workspace open.
+Future<void> updateReferenceValue(
+    String key, String? Function(String?) update) async {
   await _migrate();
   final db = await _open();
   final transaction = db.transaction(_storeName.toJS, 'readwrite');
   final committed = _committed(transaction);
   final store = transaction.objectStore(_storeName);
-  for (final entry in values.entries) {
-    if (entry.value == null) {
-      store.delete(entry.key.toJS);
-    } else {
-      store.put(entry.value!.toJS, entry.key.toJS);
+  final request = store.get(key.toJS);
+  request.onsuccess = ((web.Event _) {
+    try {
+      final next = update((request.result as JSString?)?.toDart);
+      if (next != null) store.put(next.toJS, key.toJS);
+    } catch (_) {
+      transaction.abort();
     }
-  }
+  }).toJS;
   await committed;
 }

@@ -1124,7 +1124,7 @@ class _MainShellState extends State<MainShell> {
     final central = _showComparison
         ? CompareScreen(
             key: ValueKey(
-              'comparison-${_comparisonWork?.jobId ?? 'personal'}-${_personalRetry?.id ?? 'new'}',
+              'comparison-${user?.id}-$organizationId-${_comparisonWork?.jobId ?? 'personal'}-${_personalRetry?.id ?? 'new'}',
             ),
             entitlements: _entitlements,
             organizationAccess: _organizationAccess,

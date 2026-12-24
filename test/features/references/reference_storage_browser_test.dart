@@ -2,7 +2,7 @@
 library;
 
 import 'dart:convert';
-import 'dart:typed_data';
+import 'package:photo_compare/features/references/infrastructure/reference_preferences_web.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,6 +11,7 @@ import 'package:photo_compare/features/references/references.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  final store = ReferenceStorage(ownerUserId: 'owner');
   test(
       'migrates references and saves unchanged large images beyond localStorage quota',
       () async {
@@ -28,9 +29,10 @@ void main() {
       'reference_profiles_job_bindings_v1':
           jsonEncode({'old-job': 'old-reference'}),
     });
-    final old = await ReferenceStorage.loadActiveProfile();
-    expect(old!.bytes, [1, 2, 3]);
-    expect((await ReferenceStorage.loadForJob('old-job'))!.id, 'old-reference');
+    expect(await store.loadActiveProfile(), isNull);
+    expect(await store.loadForJob('old-job'), isNull);
+    final legacy = await readReferenceValue('reference_profiles_v2');
+    expect(jsonDecode(legacy!)[0]['bytes'], base64Encode([1, 2, 3]));
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('reference_profiles_v2'), isNull);
     expect(prefs.getString('reference_profiles_active_id_v2'), isNull);
@@ -51,24 +53,32 @@ void main() {
     addTearDown(
         () => web.window.localStorage.removeItem('reference-quota-control'));
 
-    await ReferenceStorage.saveProfile(
+    await store.saveProfile(
         id: 'large-reference', bytes: large, label: 'Большой эталон');
-    await ReferenceStorage.bindToJob(
-        jobId: 'new-job', referenceId: 'large-reference');
-    // Force reads from the browser database rather than the UI notifier.
-    ReferenceStorage.profiles.value = const [];
-    final restored = await ReferenceStorage.loadForJob('new-job');
+    await store.bindToJob(jobId: 'new-job', referenceId: 'large-reference');
+    final other = ReferenceStorage(ownerUserId: 'other');
+    expect(await other.loadProfiles(), isEmpty);
+    expect(await other.loadForJob('new-job'), isNull);
+
+    final restored = await store.loadForJob('new-job');
     expect(restored!.bytes.length, large.length);
     expect(listEquals(restored.bytes, large), isTrue);
-    expect((await ReferenceStorage.loadActiveProfile())!.id, 'large-reference');
-    expect((await ReferenceStorage.loadProfiles()), hasLength(2));
+    expect((await store.loadActiveProfile())!.id, 'large-reference');
+    expect((await store.loadProfiles()), hasLength(1));
     expect(prefs.getString('reference_profiles_v2'), isNull);
 
-    await ReferenceStorage.delete('large-reference');
-    expect(await ReferenceStorage.loadForJob('new-job'), isNull);
-    expect((await ReferenceStorage.loadActiveProfile())!.id, 'old-reference');
-    await ReferenceStorage.clear();
-    expect(await ReferenceStorage.loadProfiles(), isEmpty);
-    expect(await ReferenceStorage.loadForJob('old-job'), isNull);
+    final old = await store.saveProfile(
+        id: 'replace', bytes: Uint8List.fromList([1]), label: 'old');
+    final latest = await store.saveProfile(
+        id: 'replace', bytes: Uint8List.fromList([2]), label: 'new');
+    await store.releaseUnboundCopy(old);
+    expect((await store.loadActiveProfile())?.bytes, [2]);
+    await store.releaseUnboundCopy(latest);
+    await store.delete('large-reference');
+    expect(await store.loadForJob('new-job'), isNull);
+    expect(await store.loadActiveProfile(), isNull);
+    await store.clear();
+    expect(await store.loadProfiles(), isEmpty);
+    expect(await store.loadForJob('old-job'), isNull);
   });
 }

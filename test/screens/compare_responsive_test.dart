@@ -84,18 +84,12 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     const png =
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-    SharedPreferences.setMockInitialValues({
-      'reference_profiles_v2': jsonEncode([
-        {
-          'id': 'old-reference',
-          'label': 'Сохранённый эталон',
-          'bytes': png,
-          'layoutProfile': null,
-          'createdAt': '2026-10-26T10:00:00.000Z',
-        }
-      ]),
-      'reference_profiles_active_id_v2': 'old-reference',
-    });
+    SharedPreferences.setMockInitialValues({});
+    final store = ReferenceStorage(ownerUserId: 'pro-author');
+    await store.saveProfile(
+        id: 'old-reference',
+        bytes: base64Decode(png),
+        label: 'Сохранённый эталон');
     Widget screen() => MaterialApp(
             home: Scaffold(
                 body: CompareScreen(
@@ -123,14 +117,14 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('workspace-mode-reference')));
     await tester.pumpAndSettle();
     expect(find.text('Загрузить эталон'), findsNothing);
-    expect((await ReferenceStorage.loadProfiles()).single.id, 'old-reference');
+    expect((await store.loadProfiles()).single.id, 'old-reference');
     // Returning for a new check must not silently reuse the explicit old choice.
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     await tester.pumpWidget(screen());
     await tester.pumpAndSettle();
     expect(find.text('Загрузить эталон'), findsOneWidget);
-    expect((await ReferenceStorage.loadProfiles()).single.id, 'old-reference');
+    expect((await store.loadProfiles()).single.id, 'old-reference');
     expect(tester.takeException(), isNull);
   });
 
@@ -1206,30 +1200,18 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     const png =
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-    SharedPreferences.setMockInitialValues({
-      'reference_profiles_v2': jsonEncode([
-        {
-          'id': 'reference-job-1',
-          'label': 'Эталон работы 1',
-          'bytes': png,
-          'layoutProfile': null,
-          'createdAt': '2026-10-26T10:00:00.000Z',
-        },
-        {
-          'id': 'reference-other',
-          'label': 'Эталон другой работы',
-          'bytes': png,
-          'layoutProfile': null,
-          'createdAt': '2026-10-26T11:00:00.000Z',
-        },
-      ]),
-      'reference_profiles_active_id_v2': 'reference-other',
-      'reference_profiles_job_bindings_v1': jsonEncode({
-        'job-1': 'reference-job-1',
-      }),
-    });
-    expect((await ReferenceStorage.loadForJob('job-1'))?.id, 'reference-job-1');
-
+    SharedPreferences.setMockInitialValues({});
+    final store = ReferenceStorage(
+        ownerUserId: 'guest', organizationId: 'organization-1');
+    await store.saveProfile(
+        id: 'reference-job-1',
+        label: 'Эталон работы 1',
+        bytes: base64Decode(png));
+    await store.bindToJob(jobId: 'job-1', referenceId: 'reference-job-1');
+    await store.saveProfile(
+        id: 'reference-other',
+        label: 'Эталон другой работы',
+        bytes: base64Decode(png));
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -1254,9 +1236,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pumpAndSettle();
-    final preferences = await SharedPreferences.getInstance();
-    expect(preferences.getString('reference_profiles_active_id_v2'),
-        'reference-job-1');
+    expect((await store.loadActiveProfile())?.id, 'reference-job-1');
 
     final stageLabels = tester
         .widgetList<Semantics>(find.byType(Semantics))
@@ -1276,7 +1256,8 @@ void main() {
           )
           .first,
     );
-    expect(referenceTooltip.message, startsWith('ЭТАЛОН 26.10.2026 '));
+    expect(referenceTooltip.message,
+        matches(RegExp(r'^ЭТАЛОН \d{2}\.\d{2}\.\d{4} \d{2}:\d{2}')));
     expect(tester.takeException(), isNull);
   });
 
