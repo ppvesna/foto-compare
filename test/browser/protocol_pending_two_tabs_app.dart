@@ -125,6 +125,7 @@ class _Peer {
 }
 
 void _startTabB() {
+  Future<void>? pendingHistory;
   final channel = web.BroadcastChannel('trimatrix-pending-two-tabs-regression');
   channel.onmessage = ((web.MessageEvent event) {
     final message = Map<String, dynamic>.from(
@@ -134,8 +135,29 @@ void _startTabB() {
       Object? failure;
       try {
         switch (message['action']) {
+          case 'load-history':
+            await CheckHistoryService.load();
+          case 'save-history-b':
+            await CheckHistoryService.saveLast(_protocol(1, id: 'tab-b'));
+          case 'assert-two-records':
+            await CheckHistoryService.load();
+            final rows = CheckHistoryService.checks.value;
+            _check(
+                rows.length == 2 &&
+                    rows.any((p) => p.id == 'tab-a') &&
+                    rows.any((p) => p.id == 'tab-b' && p.revision == 2),
+                'History lost a row or update: ${rows.map((p) => p.id).toList()}');
           case 'save-v2':
-            await _seed(_protocol(2));
+            final newer = _protocol(2);
+            await PersonalProtocolCache.retain(newer,
+                reference: _reference, sample: _sample, preview: _preview);
+            // A is inside the history lock. Start B's index update and let A
+            // resume; B's actual IndexedDB payload is already committed.
+            pendingHistory = CheckHistoryService.saveLast(
+                PersonalProtocolCache.summary(newer, uploaded: false),
+                retainAll: true);
+          case 'finish-history':
+            await pendingHistory!;
           case 'reload':
             web.window.location.reload();
             return; // A waits for the new document's ready signal instead of a reply.
@@ -209,10 +231,26 @@ Future<void> main() async {
   final originalStore = SharedPreferencesStorePlatform.instance;
   try {
     await CheckHistoryService.clearLast();
-    await _seed(_protocol(1));
     tabB = web.window.open('/?tab=B', 'trimatrix-pending-tab-b');
     _check(tabB != null, 'Second tab was blocked');
     await peer.ready.future.timeout(const Duration(seconds: 20));
+    await CheckHistoryService.clearLast();
+    await peer.call('load-history');
+    await Future.wait([
+      CheckHistoryService.saveLast(_protocol(1, id: 'tab-a')),
+      peer.call('save-history-b'),
+    ]);
+    // Tab A must see B's row for this update, even without an explicit reload.
+    await CheckHistoryService.updateProtocol(_protocol(2, id: 'tab-b'));
+    peer.ready = Completer<void>();
+    peer.channel
+        .postMessage(jsonEncode({'kind': 'request', 'action': 'reload'}).toJS);
+    await peer.ready.future.timeout(const Duration(seconds: 20));
+    await peer.call('assert-two-records');
+    results.add(
+        'Concurrent history saves and a stale-tab update survive document reload');
+    await CheckHistoryService.clearLast();
+    await _seed(_protocol(1));
     final pausedStore = _PausedHistoryStore(originalStore);
     SharedPreferencesStorePlatform.instance = pausedStore;
     final confirmationA = PersonalProtocolCache.confirmed(_protocol(1));
@@ -220,6 +258,7 @@ Future<void> main() async {
     await peer.call('save-v2');
     pausedStore.resume.complete();
     await confirmationA;
+    await peer.call('finish-history');
     SharedPreferencesStorePlatform.instance = originalStore;
     peer.ready = Completer<void>();
     // Reload B's actual document: all its Dart statics/preferences caches restart.

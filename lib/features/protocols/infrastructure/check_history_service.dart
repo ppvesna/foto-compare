@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../domain/check_protocol.dart';
+import 'history_lock_native.dart'
+    if (dart.library.js_interop) 'history_lock_web.dart';
 
 class CheckHistoryService {
   static const _lastCheckKey = 'last_check_protocol_v1';
@@ -63,94 +65,92 @@ class CheckHistoryService {
         .toList(growable: false);
   }
 
+  static Future<List<CheckProtocol>> _readStored({bool recoverLegacy = false}) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (kIsWeb) await prefs.reload();
+    final listRaw = prefs.getString(_checksKey);
+    if (listRaw != null && listRaw.isNotEmpty) {
+      try {
+        return (jsonDecode(listRaw) as List)
+            .map((item) => CheckProtocol.fromJson(Map<String, dynamic>.from(item as Map)))
+            .toList();
+      } catch (_) {
+        // Loading can recover the legacy last record. A mutation must never
+        // replace an unreadable full index with just that compatibility copy.
+        if (!recoverLegacy) rethrow;
+      }
+    }
+    final raw = prefs.getString(_lastCheckKey);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      return [CheckProtocol.fromJson(Map<String, dynamic>.from(jsonDecode(raw) as Map))];
+    } catch (_) {
+      if (!recoverLegacy) rethrow;
+      return [];
+    }
+  }
+
+  static void _publish(List<CheckProtocol> next) {
+    checks.value = next;
+    lastCheck.value = next.firstOrNull;
+  }
+
   static Future<void> load() => _serial(() async {
-        final prefs = await SharedPreferences.getInstance();
-        final raw = prefs.getString(_lastCheckKey);
-        final listRaw = prefs.getString(_checksKey);
-        if (listRaw != null && listRaw.isNotEmpty) {
-          try {
-            final list = (jsonDecode(listRaw) as List)
-                .map((e) => CheckProtocol.fromJson(
-                      Map<String, dynamic>.from(e as Map),
-                    ))
-                .toList()
-              ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-            checks.value = list;
-            lastCheck.value = list.firstOrNull;
-            return;
-          } catch (_) {
-            checks.value = const [];
-          }
-        }
-        if (raw == null || raw.isEmpty || lastCheck.value != null) return;
-        try {
-          lastCheck.value = CheckProtocol.fromJson(
-            Map<String, dynamic>.from(jsonDecode(raw) as Map),
-          );
-          checks.value = [lastCheck.value!];
-        } catch (_) {
-          lastCheck.value = null;
-        }
+        final rows = await _readStored(recoverLegacy: true);
+        rows.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        _publish(rows);
       });
+
+  static Future<void> _mutate(
+          List<CheckProtocol> Function(List<CheckProtocol>) change) =>
+      _serial(() => withHistoryLock(() async {
+            // Another tab can have committed since this tab last loaded.
+            final current = kIsWeb ? await _readStored() : checks.value;
+            final next = change(current);
+            await _persist(next);
+            _publish(next);
+          }));
 
   static Future<void> saveLast(CheckProtocol protocol,
           {bool retainAll = false}) =>
-      _serial(() async {
+      _mutate((rows) {
         bool sameScope(CheckProtocol candidate) =>
             candidate.ownerUserId == protocol.ownerUserId &&
             candidate.organizationId == protocol.organizationId;
-        final candidates = checks.value.where(
+        final candidates = rows.where(
           (candidate) => sameScope(candidate) && candidate.id != protocol.id,
         );
-        final currentScope = retainAll ? candidates : candidates.take(29);
-        final otherScopes =
-            checks.value.where((candidate) => !sameScope(candidate));
-        final next = [protocol, ...currentScope, ...otherScopes];
-        await _persist(next);
-        checks.value = next;
-        lastCheck.value = protocol;
+        return [
+          protocol,
+          ...(retainAll ? candidates : candidates.take(29)),
+          ...rows.where((candidate) => !sameScope(candidate)),
+        ];
       });
 
-  static Future<void> clearLast() => _serial(() async {
+  static Future<void> clearLast() => _serial(() => withHistoryLock(() async {
         await _persist(const []);
-        lastCheck.value = null;
-        checks.value = const [];
-      });
+        _publish(const []);
+      }));
 
-  static Future<void> updateProtocol(CheckProtocol protocol) =>
-      _serial(() async {
-        final index = checks.value.indexWhere((candidate) =>
+  static Future<void> updateProtocol(CheckProtocol protocol) => _mutate((rows) {
+        final index = rows.indexWhere((candidate) =>
             candidate.id == protocol.id &&
             candidate.ownerUserId == protocol.ownerUserId &&
             candidate.organizationId == protocol.organizationId);
         if (index < 0) throw StateError('Проверка не найдена в истории.');
-        final next = List<CheckProtocol>.of(checks.value)..[index] = protocol;
-        final last = lastCheck.value;
-        final replaceLast = last?.id == protocol.id &&
-            last?.ownerUserId == protocol.ownerUserId &&
-            last?.organizationId == protocol.organizationId;
-        await _persist(next);
-        if (replaceLast) {
-          lastCheck.value = protocol;
-        }
-        checks.value = next;
+        return List<CheckProtocol>.of(rows)..[index] = protocol;
       });
 
   static Future<void> clearScope({
     required String ownerUserId,
     String? organizationId,
   }) =>
-      _serial(() async {
+      _mutate((rows) {
         final normalizedOrganizationId = organizationId?.trim() ?? '';
-        final next = checks.value
-            .where(
-              (protocol) =>
-                  protocol.ownerUserId != ownerUserId ||
-                  protocol.organizationId != normalizedOrganizationId,
-            )
+        return rows
+            .where((protocol) =>
+                protocol.ownerUserId != ownerUserId ||
+                protocol.organizationId != normalizedOrganizationId)
             .toList(growable: false);
-        await _persist(next);
-        checks.value = next;
-        lastCheck.value = next.isEmpty ? null : next.first;
       });
 }
