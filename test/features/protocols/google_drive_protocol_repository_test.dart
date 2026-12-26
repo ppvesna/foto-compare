@@ -147,13 +147,194 @@ void main() {
     final a =
         GoogleDriveProtocolCloudRepository(storage: storage, ownerUserId: 'a');
     expect((await a.listAccessibleProtocols()).single.ownerUserId, 'a');
-    await a.saveProtocol(protocol('a'));
+    await a.saveProtocol(
+        CheckProtocol.fromJson({...protocol('a').toJson(), 'revision': 2}));
+    final updated = (await a.listAccessibleProtocols()).single;
+    expect(updated.protocol.revision, 2);
     expect(await storage.download('trimatrix-personal-protocol-index-v1.json'),
         legacy);
     final b =
         GoogleDriveProtocolCloudRepository(storage: storage, ownerUserId: 'b');
     expect((await b.listAccessibleProtocols()).single.ownerUserId, 'b');
   });
+  test(
+      'two offline clients publishing from the same Drive snapshot retain both checks',
+      () async {
+    // Each device reads the same initially empty Drive. Replay their actual
+    // writes to one backend, preserving both clients' request order.
+    final devices = [_RecordingStorage(), _RecordingStorage()];
+    for (final (i, device) in devices.indexed) {
+      final client = GoogleDriveProtocolCloudRepository(
+          storage: device, ownerUserId: 'owner');
+      final protocol = CheckProtocol(
+          id: 'device-$i',
+          createdAt: DateTime.utc(2026),
+          ownerUserId: 'owner',
+          score: 90,
+          verdict: 'OK',
+          refSize: '1x1',
+          cmpSize: '1x1',
+          labId: '-',
+          labMatch: null,
+          stages: const []);
+      await client.saveProtocol(protocol, previewPng: Uint8List.fromList([i]));
+    }
+    for (final order in [devices, devices.reversed]) {
+      final drive =
+          MockCloudStorage(location: AssetStorageLocation.googleDrive);
+      for (final device in order) {
+        for (final write in device.uploads) {
+          await drive.upload(write);
+        }
+      }
+      final reopened = GoogleDriveProtocolCloudRepository(
+          storage: drive, ownerUserId: 'owner');
+      final checks = await reopened.listAccessibleProtocols();
+      expect(checks.map((r) => r.protocol.id),
+          unorderedEquals(['device-0', 'device-1']));
+      for (final check in checks) {
+        expect(await reopened.loadPreview(check),
+            [int.parse(check.protocol.id.split('-').last)]);
+      }
+    }
+  });
+
+  test(
+      'one conflict survives archive reload while two healthy checks remain downloadable',
+      () async {
+    final initial = CheckProtocol(
+        id: 'one',
+        ownerUserId: 'owner',
+        createdAt: DateTime.utc(2026),
+        score: 90,
+        verdict: 'OK',
+        refSize: '1x1',
+        cmpSize: '1x1',
+        labId: '-',
+        labMatch: null,
+        stages: const []);
+    final drive = _RecordingStorage();
+    for (final decision in ['approved', 'blocked']) {
+      final device = _RecordingStorage();
+      final client = GoogleDriveProtocolCloudRepository(
+          storage: device, ownerUserId: 'owner');
+      await client.saveProtocol(CheckProtocol.fromJson(
+          {...initial.toJson(), 'inspectionDecision': decision}));
+      for (final write in device.uploads) {
+        await drive.upload(write);
+      }
+    }
+    final published = drive.uploads.where((u) => u.archiveCollection != null);
+    expect(published.map((u) => u.id).toSet(), hasLength(2));
+    expect(published.map((u) => u.archiveRecordId).toSet(), hasLength(1));
+    final writer = GoogleDriveProtocolCloudRepository(
+        storage: drive, ownerUserId: 'owner');
+    for (final (index, id) in ['two', 'three'].indexed) {
+      final image = Uint8List.fromList([index + 1]);
+      await writer.saveProtocol(
+          CheckProtocol.fromJson({...initial.toJson(), 'id': id}),
+          sampleImage: image,
+          previewPng: image,
+          referenceImage: image);
+    }
+    final reopened = GoogleDriveProtocolCloudRepository(
+        storage: drive, ownerUserId: 'owner');
+    final checks = await reopened.listAccessibleProtocols();
+    expect(checks.map((r) => r.protocol.id),
+        unorderedEquals(['one', 'two', 'three']));
+    expect(
+        checks.singleWhere((r) => r.protocol.id == 'one').conflictRevision, 1);
+    final conflict = throwsA(isA<StateError>()
+        .having((e) => e.message, 'message', contains('Конфликт')));
+    await expectLater(reopened.downloadBundle(initial), conflict);
+    await expectLater(
+        reopened.saveProtocol(
+            CheckProtocol.fromJson({...initial.toJson(), 'revision': 2})),
+        conflict);
+    await expectLater(reopened.setArchived(initial, true), conflict);
+    for (final (index, id) in ['two', 'three'].indexed) {
+      final good = checks.singleWhere((r) => r.protocol.id == id);
+      expect(good.conflictRevision, isNull);
+      final zip = ZipDecoder()
+          .decodeBytes(await reopened.downloadBundle(good.protocol));
+      expect(
+          jsonDecode(utf8.decode(
+              zip.findFile('protocol.json')!.content as List<int>))['id'],
+          id);
+      expect(
+          zip.files
+              .singleWhere((f) => f.name.startsWith('Карта отличий.'))
+              .content,
+          [index + 1]);
+    }
+    final decisions = <String>[];
+    await for (final bytes in drive.archiveRows(
+        published.first.archiveCollection!,
+        recordId: published.first.archiveRecordId)) {
+      decisions.add(jsonDecode(utf8.decode(bytes))['protocol']
+          ['inspectionDecision'] as String);
+    }
+    expect(decisions, unorderedEquals(['approved', 'blocked']));
+  });
+
+  for (final archiveFirst in [true, false]) {
+    test(
+        'same check keeps decision and archive flag when archive publishes ${archiveFirst ? "first" : "last"}',
+        () async {
+      final initial = _RecordingStorage();
+      GoogleDriveProtocolCloudRepository client(MockCloudStorage drive) =>
+          GoogleDriveProtocolCloudRepository(
+              storage: drive, ownerUserId: 'owner');
+      final v1 = CheckProtocol(
+          id: 'same',
+          ownerUserId: 'owner',
+          createdAt: DateTime.utc(2026),
+          score: 90,
+          verdict: 'OK',
+          refSize: '1x1',
+          cmpSize: '1x1',
+          labId: '-',
+          labMatch: null,
+          stages: const [],
+          inspectionDecision: 'approved');
+      final image = Uint8List.fromList([1]);
+      await client(initial).saveProtocol(v1,
+          referenceImage: image, sampleImage: image, previewPng: image);
+      final a = _RecordingStorage(), b = _RecordingStorage();
+      for (final device in [a, b]) {
+        for (final write in initial.uploads) {
+          await device.upload(write);
+        }
+        device.uploads.clear();
+      }
+      await client(a).setArchived(v1, true);
+      await client(b).saveProtocol(CheckProtocol.fromJson(
+          {...v1.toJson(), 'revision': 2, 'inspectionDecision': 'blocked'}));
+      for (final device in archiveFirst ? [a, b] : [b, a]) {
+        for (final write in device.uploads) {
+          await initial.upload(write);
+        }
+      }
+      final reopened = client(initial);
+      final listed = (await reopened.listAccessibleProtocols()).single.protocol;
+      expect((listed.revision, listed.inspectionDecision, listed.archived),
+          (2, 'blocked', true));
+      final bundle =
+          ZipDecoder().decodeBytes(await reopened.downloadBundle(v1));
+      final json = jsonDecode(
+          utf8.decode(bundle.findFile('protocol.json')!.content as List<int>));
+      expect((json['revision'], json['inspectionDecision'], json['archived']),
+          (2, 'blocked', true));
+      expect(a.uploads, hasLength(1));
+      await reopened.setArchived(v1, false);
+      final restored =
+          (await reopened.listAccessibleProtocols()).single.protocol;
+      expect(
+          (restored.revision, restored.inspectionDecision, restored.archived),
+          (2, 'blocked', false));
+    });
+  }
+
   test('concurrent saves in one author archive retain both checks', () async {
     final storage =
         MockCloudStorage(location: AssetStorageLocation.googleDrive);

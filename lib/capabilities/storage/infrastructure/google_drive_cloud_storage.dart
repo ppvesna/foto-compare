@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -55,7 +56,7 @@ class GoogleSignInDriveAuthorization implements GoogleDriveAuthorization {
   }
 }
 
-class GoogleDriveCloudStorage implements CloudStorage {
+class GoogleDriveCloudStorage implements DriveArchiveStorage {
   static const _apiHost = 'www.googleapis.com';
   static const _folderMimeType = 'application/vnd.google-apps.folder';
   static const _rootFolderName = 'Trimatrix';
@@ -125,6 +126,10 @@ class GoogleDriveCloudStorage implements CloudStorage {
       if (existingId == null) 'parents': [folderId],
       'appProperties': {
         'trimatrixAssetId': upload.id,
+        if (upload.archiveRecordId != null)
+          'trimatrixRecord': upload.archiveRecordId!,
+        if (upload.archiveCollection != null)
+          'trimatrixArchive': upload.archiveCollection!,
         if (upload.checksum != null) 'checksum': upload.checksum!,
       },
     };
@@ -275,6 +280,11 @@ class GoogleDriveCloudStorage implements CloudStorage {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
       final expected = prefs.getString(key);
+      final pinnedAccount = Zone.current[this];
+      if (pinnedAccount != null && expected != pinnedAccount) {
+        throw StateError(
+            'Google-аккаунт изменился во время отправки проверки.');
+      }
       if (expected == null) {
         throw StateError(
             'Подключите Google Drive для этого пользователя Trimatrix в настройках хранения.');
@@ -302,6 +312,53 @@ class GoogleDriveCloudStorage implements CloudStorage {
       }
     }
     return headers;
+  }
+
+  @override
+  Future<T> withCurrentAccount<T>(Future<T> Function() operation) async {
+    await _requireHeaders();
+    return runZoned(operation, zoneValues: {this: _verifiedAccount});
+  }
+
+  @override
+  Stream<Uint8List> archiveRows(String collection, {String? recordId}) async* {
+    final headers = await _requireHeaders();
+    final escaped = collection.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+    var query =
+        "trashed = false and appProperties has { key='trimatrixArchive' and value='$escaped' }";
+    if (recordId != null) {
+      final id = recordId.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+      // Older rows only have the logical ID. New variants share a record tag.
+      query +=
+          " and (appProperties has { key='trimatrixAssetId' and value='$id' } or appProperties has { key='trimatrixRecord' and value='$id' })";
+    }
+    String? token;
+    do {
+      final response = await _http.get(
+          Uri.https(_apiHost, '/drive/v3/files', {
+            'q': query,
+            'spaces': 'drive',
+            'orderBy': 'modifiedTime desc',
+            'fields': 'nextPageToken,incompleteSearch,files(id)',
+            'pageSize': '100',
+            if (token != null) 'pageToken': token,
+          }),
+          headers: headers);
+      _requireSuccess(response, operation: 'чтение списка проверок');
+      final page = jsonDecode(response.body) as Map;
+      if (page['incompleteSearch'] == true) {
+        throw StateError('Google Drive вернул неполный список проверок.');
+      }
+      for (final file in page['files'] as List) {
+        final row = await _http.get(
+            Uri.https(
+                _apiHost, '/drive/v3/files/${file['id']}', {'alt': 'media'}),
+            headers: headers);
+        _requireSuccess(row, operation: 'чтение записи проверки');
+        yield row.bodyBytes;
+      }
+      token = page['nextPageToken'] as String?;
+    } while (token != null);
   }
 
   Future<Map<String, String>> authorizedHeaders() => _requireHeaders();

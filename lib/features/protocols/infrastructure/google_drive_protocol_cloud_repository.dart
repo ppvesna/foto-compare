@@ -29,7 +29,11 @@ class GoogleDriveProtocolCloudRepository
   String _payload(CheckProtocol p) =>
       jsonEncode(_ordered({...p.toJson(), 'archived': false}));
 
-  final CloudStorage storage;
+  final DriveArchiveStorage storage;
+  String get _collection => _token('archive-rows-v2');
+  String _rowId(String protocolId) => 'check-row-${_token(protocolId)}';
+  String get _archiveFlags => _token('archive-flags-v1');
+  String _flagId(String id) => 'archive-flag-${_token(id)}';
   final String ownerUserId;
 
   static final Map<String, Future<void>> _queues = {};
@@ -56,13 +60,14 @@ class GoogleDriveProtocolCloudRepository
     Uint8List? referenceImage,
     Uint8List? sampleImage,
   }) {
-    final task =
-        _pendingSave.catchError((Object _) {}).then((_) => _saveProtocol(
+    final task = _pendingSave
+        .catchError((Object _) {})
+        .then((_) => storage.withCurrentAccount(() => _saveProtocol(
               protocol,
               previewPng: previewPng,
               referenceImage: referenceImage,
               sampleImage: sampleImage,
-            ));
+            )));
     _pendingSave = task;
     return task;
   }
@@ -72,17 +77,13 @@ class GoogleDriveProtocolCloudRepository
     Uint8List? previewPng,
     Uint8List? referenceImage,
     Uint8List? sampleImage,
-    bool? archivedOverride,
   }) async {
     if (protocol.ownerUserId != ownerUserId ||
         protocol.organizationId.isNotEmpty ||
         protocol.localSummary) {
       throw StateError('Можно сохранять только собственные личные проверки.');
     }
-    final records = await _loadIndex();
-    final previous = records
-        .where((record) => (record['protocol'] as Map?)?['id'] == protocol.id)
-        .firstOrNull;
+    final previous = await _findRecord(protocol.id);
     if (previous != null) {
       final current = CheckProtocol.fromJson(
           Map<String, dynamic>.from(previous['protocol'] as Map));
@@ -109,11 +110,30 @@ class GoogleDriveProtocolCloudRepository
             'Исходник этой попытки уже сохранён. Для нового изображения выполните повторную проверку.');
       }
     }
+    if (previous != null &&
+        previous['protocol']['revision'] == protocol.revision) {
+      // An acknowledged first publication may be retried after a network error,
+      // including a row written with the older asset naming convention.
+      for (final (bytes, field) in [
+        (referenceImage, 'referenceAssetId'),
+        (sampleImage, 'sampleAssetId'),
+        (previewPng, 'previewAssetId'),
+      ]) {
+        if (bytes == null) continue;
+        final asset = previous[field] as String?;
+        if (asset == null ||
+            sha256.convert(await storage.download(asset)) !=
+                sha256.convert(bytes)) {
+          throw StateError(
+              'Конфликт данных проверки ${protocol.id}, ревизия ${protocol.revision}.');
+        }
+      }
+      return;
+    }
     protocol = CheckProtocol.fromJson({
       ...protocol.toJson(),
-      'archived': archivedOverride ??
-          (previous?['protocol'] as Map?)?['archived'] ??
-          protocol.archived
+      'archived':
+          (previous?['protocol'] as Map?)?['archived'] ?? protocol.archived
     });
     final referenceKey = referenceImage == null
         ? ((previous?['referenceFolderKey'] as String?) ?? protocol.referenceId)
@@ -135,7 +155,8 @@ class GoogleDriveProtocolCloudRepository
     ];
     String? previewAssetId;
     if (previewPng != null) {
-      previewAssetId = _assetId('protocol-${protocol.id}-preview.png');
+      previewAssetId =
+          'preview-${_token('${protocol.id}/${sha256.convert(previewPng)}')}.png';
       await storage.upload(
         CloudAssetUpload(
           id: previewAssetId,
@@ -158,11 +179,24 @@ class GoogleDriveProtocolCloudRepository
     final sampleAssetId = await _uploadImage(
       protocol: protocol,
       kind: 'sample',
+      assetId: sampleImage == null
+          ? null
+          : 'source-${_token('${protocol.id}/$sampleDigest')}-sample.${detectImageAssetFormat(sampleImage).extension}',
       label: protocol.sampleLabel,
       bytes: sampleImage,
       folders: folders,
     );
 
+    final row = {
+      'protocol': protocol.toJson(),
+      'ownerUserId': ownerUserId,
+      'referenceFolderKey': referenceKey,
+      'referenceDigest': referenceDigest ?? previous?['referenceDigest'],
+      'sampleDigest': sampleDigest ?? previous?['sampleDigest'],
+      'previewAssetId': previewAssetId ?? previous?['previewAssetId'],
+      'referenceAssetId': referenceAssetId ?? previous?['referenceAssetId'],
+      'sampleAssetId': sampleAssetId ?? previous?['sampleAssetId'],
+    };
     for (final entry in {
       'protocol.json':
           const JsonEncoder.withIndent('  ').convert(protocol.toJson()),
@@ -176,44 +210,59 @@ class GoogleDriveProtocolCloudRepository
           bytes: Uint8List.fromList(utf8.encode(entry.value)),
           folders: folders));
     }
-    records.removeWhere(
-      (record) =>
-          (record['protocol'] as Map?)?['id']?.toString() == protocol.id,
-    );
-    records.insert(0, {
-      'protocol': protocol.toJson(),
-      'ownerUserId': ownerUserId,
-      'referenceFolderKey': referenceKey,
-      'savedAt': DateTime.now().toUtc().toIso8601String(),
-      'referenceDigest': referenceDigest ?? previous?['referenceDigest'],
-      'sampleDigest': sampleDigest ?? previous?['sampleDigest'],
-      'previewAssetId': previewAssetId ?? previous?['previewAssetId'],
-      'referenceAssetId': referenceAssetId ?? previous?['referenceAssetId'],
-      'sampleAssetId': sampleAssetId ?? previous?['sampleAssetId'],
-    });
-    await _writeIndex(records);
-  }
-
-  Future<void> _writeIndex(List<Map<String, dynamic>> records) async {
     await storage.upload(
       CloudAssetUpload(
-        id: _indexAssetId,
-        name: 'Trimatrix — индекс протоколов.json',
+        id: 'check-variant-${_token(jsonEncode(_ordered(row)))}',
+        archiveRecordId: _rowId(protocol.id),
+        name: 'Запись индекса.json',
+        archiveCollection: _collection,
+        folders: folders,
         mimeType: 'application/json',
-        bytes: Uint8List.fromList(utf8.encode(jsonEncode(records))),
+        bytes: Uint8List.fromList(utf8.encode(jsonEncode(
+            {...row, 'savedAt': DateTime.now().toUtc().toIso8601String()}))),
       ),
     );
+    // Observe conflicting variants published after the initial read as well.
+    await _currentRows(id: protocol.id);
   }
 
   @override
   Future<List<CloudProtocolRecord>> listAccessibleProtocols({
     int limit = 30,
   }) async {
-    final records = await _loadIndex();
-    return records.take(limit).map((record) {
+    if (limit <= 0) return [];
+    final conflicts = <String, int>{};
+    final rows = await _currentRows(conflicts: conflicts);
+    if (rows.length < limit) {
+      for (final legacy in await _loadLegacyIndex()) {
+        rows.putIfAbsent(
+            (legacy['protocol'] as Map)['id'] as String, () => legacy);
+      }
+    }
+    final visibleIds = rows.keys.take(limit).toSet();
+    final flags = <String, bool>{};
+    if (visibleIds.isNotEmpty) {
+      await for (final bytes in storage.archiveRows(_archiveFlags)) {
+        final (id, archived) = _decodeFlag(bytes);
+        if (visibleIds.contains(id)) flags.putIfAbsent(id, () => archived);
+        if (flags.length == visibleIds.length) break;
+      }
+    }
+    return rows.values.take(limit).map((record) {
       final protocol = CheckProtocol.fromJson(
-        Map<String, dynamic>.from(record['protocol'] as Map),
+        {
+          ...Map<String, dynamic>.from(record['protocol'] as Map),
+          if (flags.containsKey(record['protocol']['id']))
+            'archived': flags[record['protocol']['id']]
+        },
       );
+      final conflictRevision = conflicts[protocol.id];
+      if (conflictRevision != null) {
+        return CloudProtocolRecord(
+            protocol: protocol,
+            ownerUserId: ownerUserId,
+            conflictRevision: conflictRevision);
+      }
       return CloudProtocolRecord(
         protocol: protocol,
         ownerUserId: record['ownerUserId'] as String? ?? ownerUserId,
@@ -260,15 +309,68 @@ class GoogleDriveProtocolCloudRepository
     return id;
   }
 
+  Map<String, dynamic> _decodeRow(Uint8List bytes) {
+    final row = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    if (row['ownerUserId'] != ownerUserId ||
+        row['protocol']['ownerUserId'] != ownerUserId) {
+      throw StateError('Нет доступа к этой записи индекса.');
+    }
+    return row;
+  }
+
+  // Drive does not enforce uniqueness of appProperties. Resolve physical files
+  // by protocol and revision before applying a limit or reading bundle assets.
+  Future<Map<String, Map<String, dynamic>>> _currentRows(
+      {String? id, Map<String, int>? conflicts}) async {
+    final variants = <(String, int), Map<String, dynamic>>{};
+    final latest = <String, Map<String, dynamic>>{};
+    await for (final bytes in storage.archiveRows(_collection,
+        recordId: id == null ? null : _rowId(id))) {
+      final row = _decodeRow(bytes);
+      final protocol = row['protocol'] as Map;
+      final key = protocol['id'] as String;
+      if (id != null && id != key) {
+        throw const FormatException('Invalid protocol ID');
+      }
+      final revision = protocol['revision'] as int? ?? 1;
+      final previous = variants[(key, revision)];
+      if (previous != null) {
+        final a = Map.of(previous)..remove('savedAt');
+        final b = Map.of(row)..remove('savedAt');
+        if (jsonEncode(_ordered(a)) != jsonEncode(_ordered(b))) {
+          if (conflicts == null) {
+            throw StateError(
+                'Конфликт данных проверки $key, ревизия $revision.');
+          }
+          conflicts.update(key, (old) => old > revision ? old : revision,
+              ifAbsent: () => revision);
+        }
+        continue;
+      }
+      variants[(key, revision)] = row;
+      final current = latest[key];
+      if (current == null ||
+          revision > (current['protocol']['revision'] as int? ?? 1)) {
+        latest[key] = row;
+      }
+    }
+    return latest;
+  }
+
+  Future<Map<String, dynamic>?> _findRecord(String id) async {
+    final current = (await _currentRows(id: id))[id];
+    if (current != null) return current;
+    return (await _loadLegacyIndex())
+        .where((r) => (r['protocol'] as Map?)?['id'] == id)
+        .firstOrNull;
+  }
+
   Future<Map<String, dynamic>> _recordFor(CheckProtocol protocol) async {
     if (protocol.ownerUserId != ownerUserId ||
         protocol.organizationId.isNotEmpty) {
       throw StateError('Нет доступа к этой проверке.');
     }
-    final records = await _loadIndex();
-    final record = records
-        .where((r) => (r['protocol'] as Map?)?['id'] == protocol.id)
-        .firstOrNull;
+    final record = await _findRecord(protocol.id);
     if (record == null) {
       throw StateError('Проверка отсутствует в облачном архиве.');
     }
@@ -282,22 +384,54 @@ class GoogleDriveProtocolCloudRepository
     return id == null ? null : storage.download(id);
   }
 
+  (String, bool) _decodeFlag(Uint8List bytes) {
+    final flag = jsonDecode(utf8.decode(bytes)) as Map;
+    if (flag['ownerUserId'] != ownerUserId) {
+      throw StateError('Нет доступа к состоянию архива.');
+    }
+    return (flag['protocolId'] as String, flag['archived'] as bool);
+  }
+
+  Future<bool?> _archiveFlag(String id) async {
+    try {
+      final (storedId, archived) =
+          _decodeFlag(await storage.download(_flagId(id)));
+      if (storedId != id) throw const FormatException('Invalid archive flag');
+      return archived;
+    } on StateError catch (error) {
+      if (!error.toString().toLowerCase().contains('not found')) rethrow;
+      return null;
+    }
+  }
+
   @override
   Future<void> setArchived(CheckProtocol protocol, bool archived) {
-    final task = _pendingSave.catchError((Object _) {}).then((_) async {
-      final record = await _recordFor(protocol);
-      final currentDecision = (record['protocol'] as Map)['inspectionDecision'];
-      if (archived &&
-          currentDecision != 'approved' &&
-          currentDecision != 'blocked') {
-        throw StateError('Сначала назначьте решение по проверке.');
-      }
-      final updated = CheckProtocol.fromJson({
-        ...Map<String, dynamic>.from(record['protocol'] as Map),
-        'archived': archived,
-      });
-      await _saveProtocol(updated, archivedOverride: archived);
-    });
+    final task = _pendingSave
+        .catchError((Object _) {})
+        .then((_) => storage.withCurrentAccount(() async {
+              final record = await _recordFor(protocol);
+              final currentDecision =
+                  (record['protocol'] as Map)['inspectionDecision'];
+              if (archived &&
+                  currentDecision != 'approved' &&
+                  currentDecision != 'blocked') {
+                throw StateError('Сначала назначьте решение по проверке.');
+              }
+              await storage.upload(CloudAssetUpload(
+                id: _flagId(protocol.id),
+                archiveCollection: _archiveFlags,
+                folders: const [
+                  CloudAssetFolder('archive-flags-v1', 'Состояние архива')
+                ],
+                name: '${protocol.id}.json',
+                mimeType: 'application/json',
+                bytes: Uint8List.fromList(utf8.encode(jsonEncode({
+                  'ownerUserId': ownerUserId,
+                  'protocolId': protocol.id,
+                  'archived': archived,
+                }))),
+              ));
+            }));
     _pendingSave = task;
     return task;
   }
@@ -305,8 +439,11 @@ class GoogleDriveProtocolCloudRepository
   @override
   Future<Uint8List> downloadBundle(CheckProtocol protocol) async {
     final record = await _recordFor(protocol);
-    final current = CheckProtocol.fromJson(
-        Map<String, dynamic>.from(record['protocol'] as Map));
+    final archived = await _archiveFlag(protocol.id);
+    final current = CheckProtocol.fromJson({
+      ...Map<String, dynamic>.from(record['protocol'] as Map),
+      if (archived != null) 'archived': archived,
+    });
     final files = <String, Uint8List>{
       'protocol.json': Uint8List.fromList(utf8.encode(
           const JsonEncoder.withIndent('  ').convert(current.toJson()))),
@@ -343,7 +480,7 @@ class GoogleDriveProtocolCloudRepository
         .toList();
   }
 
-  Future<List<Map<String, dynamic>>> _loadIndex() async {
+  Future<List<Map<String, dynamic>>> _loadLegacyIndex() async {
     try {
       return await _readIndex(_indexAssetId);
     } on StateError catch (error) {

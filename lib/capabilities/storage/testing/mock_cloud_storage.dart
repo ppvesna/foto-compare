@@ -3,7 +3,7 @@ import 'dart:typed_data';
 import '../domain/cloud_storage.dart';
 import '../domain/storage_settings.dart';
 
-class MockCloudStorage implements CloudStorage {
+class MockCloudStorage implements DriveArchiveStorage {
   @override
   final AssetStorageLocation location;
 
@@ -35,6 +35,7 @@ class MockCloudStorage implements CloudStorage {
   @override
   Future<CloudAsset> upload(CloudAssetUpload upload) async {
     final key = _key(upload.id, upload.scope);
+    _assets.remove(key);
     _assets[key] = upload;
     return CloudAsset(
       id: upload.id,
@@ -64,6 +65,22 @@ class MockCloudStorage implements CloudStorage {
   }) async {
     _assets.remove(_key(assetId, scope));
   }
+
+  @override
+  Stream<Uint8List> archiveRows(String collection, {String? recordId}) async* {
+    for (final asset in _assets.values.toList().reversed) {
+      if (asset.archiveCollection == collection &&
+          (recordId == null ||
+              asset.archiveRecordId == recordId ||
+              asset.id == recordId)) {
+        yield asset.bytes;
+      }
+    }
+  }
+
+  @override
+  Future<T> withCurrentAccount<T>(Future<T> Function() operation) =>
+      operation();
 
   String _key(String assetId, CloudAssetScope scope) {
     switch (scope.type) {

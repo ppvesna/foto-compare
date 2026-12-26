@@ -22,6 +22,7 @@ class PersonalProtocolLibrary extends StatefulWidget {
 
 class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
   List<CheckProtocol> _checks = [];
+  Map<String, int> _conflicts = {};
   Set<String> _cloudIds = {};
   Set<String> _pendingIds = {};
   bool _loading = true;
@@ -44,6 +45,7 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
           in CheckHistoryService.forScope(ownerUserId: widget.ownerUserId))
         p.id: p
     };
+    final conflicts = <String, int>{};
     var cloudIds = <String>{};
     final pendingIds = <String>{};
     try {
@@ -65,6 +67,9 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
           continue;
         }
         cloudIds.add(p.id);
+        if (record.conflictRevision case final revision?) {
+          conflicts[p.id] = revision;
+        }
         if (!pendingIds.contains(p.id)) map[p.id] = p;
       }
     } catch (e) {
@@ -73,6 +78,7 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
     if (!mounted) return;
     setState(() {
       _cloudIds = cloudIds;
+      _conflicts = conflicts;
       _pendingIds = pendingIds;
       _checks = map.values.toList()
         ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
@@ -81,7 +87,7 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
   }
 
   Future<void> _action(CheckProtocol p, String action) async {
-    if (_busy) return;
+    if (_busy || _conflicts.containsKey(p.id)) return;
     final repository = widget.repository;
     if (repository is! PersonalProtocolArchive) return;
     final archive = repository as PersonalProtocolArchive;
@@ -180,6 +186,7 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
                             itemCount: rows.length,
                             itemBuilder: (context, index) {
                               final p = rows[index];
+                              final conflict = _conflicts[p.id];
                               final cloud = _cloudIds.contains(p.id);
                               final decision = switch (p.inspectionDecision) {
                                 'approved' => 'Допущен',
@@ -190,10 +197,11 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
                                   child: ListTile(
                                 title: Text(
                                     '${p.referenceLabel} · образец №${p.sampleNo} · проверка №${p.attemptNumber}'),
-                                subtitle: Text(
-                                    '${p.createdAt.toLocal()}\n${p.executorName.isEmpty ? p.ownerUserId : p.executorName} · $decision\n${_pendingIds.contains(p.id) ? 'На устройстве · изменения не отправлены' : cloud ? 'Google Drive' : 'На устройстве · не отправлено'}${p.aiAnalysisPerformed ? ' · AI-анализ' : ''}'),
+                                subtitle: Text(conflict != null
+                                    ? 'Конфликт версий в Google Drive · ревизия $conflict\nСкачивание и изменение недоступны до разрешения конфликта.'
+                                    : '${p.createdAt.toLocal()}\n${p.executorName.isEmpty ? p.ownerUserId : p.executorName} · $decision\n${_pendingIds.contains(p.id) ? 'На устройстве · изменения не отправлены' : cloud ? 'Google Drive' : 'На устройстве · не отправлено'}${p.aiAnalysisPerformed ? ' · AI-анализ' : ''}'),
                                 isThreeLine: true,
-                                onTap: p.localSummary
+                                onTap: conflict != null || p.localSummary
                                     ? null
                                     : () => showDialog<void>(
                                         context: context,
@@ -219,7 +227,8 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
                                 trailing: PopupMenuButton<String>(
                                     key:
                                         ValueKey('personal-check-menu-${p.id}'),
-                                    enabled: !_busy && !_loading,
+                                    enabled:
+                                        conflict == null && !_busy && !_loading,
                                     onSelected: (a) => _action(p, a),
                                     itemBuilder: (_) => [
                                           PopupMenuItem(

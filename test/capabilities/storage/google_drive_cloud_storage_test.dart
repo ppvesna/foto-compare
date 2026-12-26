@@ -78,6 +78,80 @@ void main() {
     expect(await storage('trimatrix-a').authorizedHeaders(), isNotEmpty);
     await expectLater(b.authorizedHeaders(), throwsStateError);
   });
+  test(
+      'explicit reconnection during a multi-file save stops before publishing on the new Drive',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final auth = _FakeGoogleDriveAuthorization();
+    final writes = <String>[];
+    final client = MockClient((req) async {
+      final token = req.headers['authorization'];
+      if (req.url.path.endsWith('/about')) {
+        return http.Response(
+            jsonEncode({
+              'user': {
+                'emailAddress': token == 'Bearer test-token'
+                    ? 'a@example.invalid'
+                    : 'b@example.invalid'
+              }
+            }),
+            200);
+      }
+      if (req.url.path == '/drive/v3/files') {
+        return http.Response(
+            req.url.queryParameters['q']!.contains('mimeType')
+                ? '{"files":[{"id":"root"}]}'
+                : '{"files":[]}',
+            200);
+      }
+      if (req.url.path.startsWith('/upload/')) {
+        writes.add(token!);
+        return http.Response('{"id":"file"}', 200);
+      }
+      return http.Response('unexpected', 500);
+    });
+    final drive = GoogleDriveCloudStorage(
+        clientId: 'test',
+        ownerUserId: 'owner',
+        authorization: auth,
+        httpClient: client);
+    await drive.connect();
+    CloudAssetUpload file(String id) => CloudAssetUpload(
+        id: id, name: id, mimeType: 'application/json', bytes: Uint8List(0));
+    await expectLater(drive.withCurrentAccount(() async {
+      await drive.upload(file('source'));
+      auth.token = 'new-token';
+      expect((await drive.connect()).state, CloudConnectionState.connected);
+      await drive.upload(file('index'));
+    }), throwsStateError);
+    expect(writes, ['Bearer test-token']);
+  });
+
+  test(
+      'Drive archive listing continues past an empty page using the next token',
+      () async {
+    final client = MockClient((req) async {
+      if (req.url.path == '/drive/v3/files/row') {
+        return http.Response.bytes([9], 200);
+      }
+      expect(req.url.queryParameters['q'],
+          contains("key='trimatrixArchive' and value='collection'"));
+      expect(req.url.queryParameters['orderBy'], 'modifiedTime desc');
+      return http.Response(
+          req.url.queryParameters['pageToken'] == null
+              ? '{"files":[],"nextPageToken":"continue"}'
+              : '{"files":[{"id":"row"}]}',
+          200);
+    });
+    final drive = GoogleDriveCloudStorage(
+        clientId: 'test',
+        authorization: _FakeGoogleDriveAuthorization(),
+        httpClient: client);
+    expect(await drive.archiveRows('collection').toList(), [
+      [9]
+    ]);
+  });
+
   test('Google Drive adapter connects and keeps assets in Trimatrix folder',
       () async {
     var folderCreated = false;

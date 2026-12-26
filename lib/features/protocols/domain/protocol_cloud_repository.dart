@@ -6,6 +6,7 @@ class CloudProtocolRecord {
   final CheckProtocol protocol;
   final String ownerUserId;
   final String? organizationId;
+  final int? conflictRevision;
   final String? previewAssetId;
   final String? previewObjectPath;
   final String? referenceAssetId;
@@ -17,6 +18,7 @@ class CloudProtocolRecord {
     required this.protocol,
     required this.ownerUserId,
     this.organizationId,
+    this.conflictRevision,
     this.previewAssetId,
     this.previewObjectPath,
     this.referenceAssetId,

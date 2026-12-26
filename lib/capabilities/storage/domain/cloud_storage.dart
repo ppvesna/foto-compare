@@ -100,6 +100,8 @@ class CloudAssetUpload {
   final String? checksum;
   final CloudAssetScope scope;
   final List<CloudAssetFolder> folders;
+  final String? archiveCollection;
+  final String? archiveRecordId;
 
   const CloudAssetUpload({
     required this.id,
@@ -108,6 +110,8 @@ class CloudAssetUpload {
     required this.bytes,
     this.scope = const CloudAssetScope.personal(),
     this.folders = const [],
+    this.archiveCollection,
+    this.archiveRecordId,
     this.checksum,
   });
 }
@@ -138,4 +142,10 @@ abstract interface class CloudStorage {
     String assetId, {
     CloudAssetScope scope = const CloudAssetScope.personal(),
   });
+}
+
+abstract interface class DriveArchiveStorage implements CloudStorage {
+  /// Published archive rows, most recently modified first.
+  Stream<Uint8List> archiveRows(String collection, {String? recordId});
+  Future<T> withCurrentAccount<T>(Future<T> Function() operation);
 }
