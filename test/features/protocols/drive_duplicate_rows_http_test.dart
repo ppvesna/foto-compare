@@ -27,6 +27,7 @@ void main() {
     String token(String key) => base64Url
         .encode(sha256.convert(utf8.encode('users/owner/$key')).bytes)
         .replaceAll('=', '');
+    String mapId(int revision) => 'preview-${token('check/${sha256.convert([revision])}')}.png';
     final collection = token('archive-rows-v2');
     final logicalId = 'check-row-${token('check')}';
     final protocol = CheckProtocol(
@@ -45,7 +46,7 @@ void main() {
           'protocol': {...protocol.toJson(), 'revision': revision},
           'referenceAssetId': 'ref',
           'sampleAssetId': 'sample',
-          'previewAssetId': 'map-$revision',
+          'previewAssetId': mapId(revision),
         };
     final files = {'physical-A': row(1), 'physical-B': row(2)};
     var reverse = false;
@@ -70,7 +71,7 @@ void main() {
               200);
         }
         if (q.contains("name = 'Trimatrix'")) ids = ['root'];
-        for (final id in ['ref', 'sample', 'map-1', 'map-2']) {
+        for (final id in ['ref', 'sample', mapId(1), mapId(2)]) {
           if (q.contains("value='$id'")) ids = [id];
         }
         // Old direct lookup deterministically returns the stale physical ID.
@@ -90,7 +91,7 @@ void main() {
       if (files.containsKey(id)) {
         return http.Response.bytes(utf8.encode(jsonEncode(files[id])), 200);
       }
-      return http.Response.bytes([id == 'map-2' ? 2 : 1], 200);
+      return http.Response.bytes([id == mapId(2) ? 2 : 1], 200);
     });
     final repo = GoogleDriveProtocolCloudRepository(
         storage: GoogleDriveCloudStorage(
@@ -117,7 +118,7 @@ void main() {
       files['physical-A'] = {...row(2), 'savedAt': 'another upload time'};
       await repo.saveProtocol(current, previewPng: Uint8List.fromList([2]));
       expect(await repo.listAccessibleProtocols(), hasLength(1));
-      files['physical-A']!['previewAssetId'] = 'map-1';
+      files['physical-A']!['previewAssetId'] = mapId(1);
       final conflict = throwsA(isA<StateError>()
           .having((e) => e.message, 'message', contains('Конфликт')));
       expect(

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
@@ -2293,6 +2294,8 @@ class _CompareScreenState extends State<CompareScreen> {
         replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
     final protocol = CheckProtocol(
       id: protocolId,
+      differenceMapDigest: widget.organizationAccess.organizationId != null
+          ? null : r.diffL3 == null ? '' : sha256.convert(r.diffL3!).toString(),
       revision: replacingCurrent ? (_currentProtocol?.revision ?? 1) + 1 : 1,
       executorName: widget.executorName,
       sampleKey: replacingCurrent

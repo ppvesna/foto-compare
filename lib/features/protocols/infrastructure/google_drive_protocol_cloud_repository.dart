@@ -17,6 +17,9 @@ class GoogleDriveProtocolCloudRepository
       .encode(sha256.convert(utf8.encode(_assetId(value))).bytes)
       .replaceAll('=', '');
 
+  String _previewId(String protocolId, String digest) =>
+      'preview-${_token('$protocolId/$digest')}.png';
+
   Object? _ordered(Object? value) {
     if (value is Map) {
       final keys = value.keys.map((k) => k.toString()).toList()..sort();
@@ -84,15 +87,25 @@ class GoogleDriveProtocolCloudRepository
       throw StateError('Можно сохранять только собственные личные проверки.');
     }
     final previous = await _findRecord(protocol.id);
-    if (previous != null) {
-      final current = CheckProtocol.fromJson(
-          Map<String, dynamic>.from(previous['protocol'] as Map));
+    final current = previous == null
+        ? null
+        : CheckProtocol.fromJson(
+            Map<String, dynamic>.from(previous['protocol'] as Map));
+    if (current != null) {
       if (protocol.revision < current.revision ||
           (protocol.revision == current.revision &&
               _payload(protocol) != _payload(current))) {
         throw StateError(
             'В облаке уже есть другая версия проверки. Обновите список перед изменением; локальная копия сохранена.');
       }
+    }
+    final digest =
+        previewPng == null ? null : sha256.convert(previewPng).toString();
+    if (digest != null &&
+        protocol.differenceMapDigest != null &&
+        protocol.differenceMapDigest != digest) {
+      throw StateError(
+          'Карта отличий не соответствует ревизии ${protocol.revision}.');
     }
     final referenceDigest = referenceImage == null
         ? null
@@ -153,10 +166,13 @@ class GoogleDriveProtocolCloudRepository
       CloudAssetFolder(_token('check/${protocol.id}'),
           'Проверка №${protocol.attemptNumber} · ${protocol.createdAt.toLocal().toIso8601String()}'),
     ];
+    final previousMap = previous?['previewAssetId'] as String?;
     String? previewAssetId;
+    if (current != null && protocol.canInheritDifferenceMap(current)) {
+      previewAssetId = previousMap;
+    }
     if (previewPng != null) {
-      previewAssetId =
-          'preview-${_token('${protocol.id}/${sha256.convert(previewPng)}')}.png';
+      previewAssetId = _previewId(protocol.id, digest!);
       await storage.upload(
         CloudAssetUpload(
           id: previewAssetId,
@@ -193,7 +209,7 @@ class GoogleDriveProtocolCloudRepository
       'referenceFolderKey': referenceKey,
       'referenceDigest': referenceDigest ?? previous?['referenceDigest'],
       'sampleDigest': sampleDigest ?? previous?['sampleDigest'],
-      'previewAssetId': previewAssetId ?? previous?['previewAssetId'],
+      'previewAssetId': previewAssetId,
       'referenceAssetId': referenceAssetId ?? previous?['referenceAssetId'],
       'sampleAssetId': sampleAssetId ?? previous?['sampleAssetId'],
     };
@@ -461,6 +477,27 @@ class GoogleDriveProtocolCloudRepository
             'Неполная старая проверка: отсутствует ${entry.value}. Полный комплект скачать невозможно.');
       }
       final bytes = await storage.download(id);
+      final sourceDigest = switch (entry.key) {
+        'referenceAssetId' => record['referenceDigest'],
+        'sampleAssetId' => record['sampleDigest'],
+        _ => null,
+      };
+      if (sourceDigest != null &&
+          sha256.convert(bytes).toString() != sourceDigest) {
+        throw StateError(
+            'Файл «${entry.value}» не соответствует ревизии ${current.revision}. ZIP не создан.');
+      }
+      if (entry.key == 'previewAssetId') {
+        final digest = sha256.convert(bytes).toString();
+        final expected = current.differenceMapDigest;
+        final matches = expected == null
+            ? id == _previewId(current.id, digest)
+            : expected == digest;
+        if (!matches) {
+          throw StateError(
+              'Не удалось подтвердить карту отличий для ревизии ${current.revision}. ZIP не создан.');
+        }
+      }
       files['${entry.value}.${detectImageAssetFormat(bytes).extension}'] =
           bytes;
     }

@@ -31,6 +31,11 @@ class PersonalProtocolCache {
         final data = old == null
             ? <String, dynamic>{}
             : Map<String, dynamic>.from(jsonDecode(old) as Map);
+        if (preview == null && data['preview'] != null) {
+          final previous = CheckProtocol.fromJson(
+              Map<String, dynamic>.from(data['protocol'] as Map));
+          if (!protocol.canInheritDifferenceMap(previous)) data.remove('preview');
+        }
         data['protocol'] = protocol.toJson();
         if (reference != null) data['reference'] = base64Encode(reference);
         if (sample != null) data['sample'] = base64Encode(sample);

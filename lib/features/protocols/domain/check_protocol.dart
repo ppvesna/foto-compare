@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'ai_analysis.dart';
 
 class CheckProtocol {
@@ -45,6 +47,8 @@ class CheckProtocol {
   final bool localSummary;
   final String cloudLocation;
   final int revision;
+  // null: older protocol; empty: this calculation produced no map.
+  final String? differenceMapDigest;
 
   const CheckProtocol({
     required this.id,
@@ -89,10 +93,12 @@ class CheckProtocol {
     this.localSummary = false,
     this.cloudLocation = '',
     this.revision = 1,
+    this.differenceMapDigest,
   });
 
   factory CheckProtocol.fromJson(Map<String, dynamic> json) => CheckProtocol(
         id: json['id'] as String,
+        differenceMapDigest: json['differenceMapDigest'] as String?,
         revision: (json['revision'] as num?)?.toInt() ?? 1,
         attemptNumber: (json['attemptNumber'] as num?)?.toInt() ?? 1,
         sampleKey: json['sampleKey'] as String? ?? '',
@@ -149,6 +155,25 @@ class CheckProtocol {
             .toList(),
       );
 
+  // For older protocols without a map fingerprint, only known metadata edits
+  // can carry over the previous comparison's map.
+  bool canInheritDifferenceMap(CheckProtocol previous) {
+    if (differenceMapDigest != null || previous.differenceMapDigest != null) {
+      return differenceMapDigest != null && differenceMapDigest!.isNotEmpty &&
+          differenceMapDigest == previous.differenceMapDigest;
+    }
+    String comparison(CheckProtocol p) {
+      final values = p.toJson();
+      for (final key in const ['revision', 'archived', 'inspectionDecision',
+        'inspectionDecisionNote', 'inspectionDecisionAt', 'aiAnalysisPerformed',
+        'aiVerdict', 'aiReport']) {
+        values.remove(key);
+      }
+      return jsonEncode(values);
+    }
+    return comparison(this) == comparison(previous);
+  }
+
   static int nextAttemptNumber(
       CheckProtocol source, Iterable<CheckProtocol> history) {
     var latest = source.attemptNumber;
@@ -169,6 +194,7 @@ class CheckProtocol {
   Map<String, dynamic> toJson() => {
         'id': id,
         'revision': revision,
+        if (differenceMapDigest != null) 'differenceMapDigest': differenceMapDigest,
         'attemptNumber': attemptNumber,
         'sampleKey': sampleKey,
         'archived': archived,
