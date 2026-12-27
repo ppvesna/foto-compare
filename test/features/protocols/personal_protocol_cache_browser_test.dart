@@ -254,6 +254,77 @@ void main() {
         newer.toJson());
     await CheckHistoryService.clearLast();
   });
+  test('delete only the displayed scoped record and never a pending upload',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    CheckHistoryService.checks.value = [];
+    CheckHistoryService.lastCheck.value = null;
+    final shown = CheckProtocol(
+      id: 'delete-shown',
+      ownerUserId: 'delete-owner',
+      createdAt: DateTime.utc(2026, 12, 19),
+      score: 90,
+      verdict: 'OK',
+      refSize: '',
+      cmpSize: '',
+      labId: '',
+      labMatch: null,
+      stages: const [],
+    );
+    final key = '${shown.ownerUserId}/${shown.id}';
+    addTearDown(() async {
+      await pending.write(key, null);
+      await CheckHistoryService.clearLast();
+    });
+    final older = CheckProtocol.fromJson({...shown.toJson(), 'id': 'older'});
+    final otherUser = CheckProtocol.fromJson(
+        {...shown.toJson(), 'ownerUserId': 'other-owner'});
+    final otherScope = CheckProtocol.fromJson(
+        {...shown.toJson(), 'organizationId': 'other-org'});
+    for (final p in [
+      older,
+      otherUser,
+      otherScope,
+      PersonalProtocolCache.summary(shown)
+    ]) {
+      await CheckHistoryService.saveLast(p, retainAll: true);
+    }
+    Future<void> deleteShown() => CheckHistoryService.deleteProtocol(
+        protocolId: shown.id, ownerUserId: shown.ownerUserId);
+    final newer = CheckProtocol.fromJson({...shown.toJson(), 'revision': 2});
+    await PersonalProtocolCache.retain(newer, sample: Uint8List.fromList([7]));
+    // The full pending payload was written, but the index still says uploaded.
+    await expectLater(deleteShown(), throwsStateError);
+    await CheckHistoryService.updateProtocol(
+        PersonalProtocolCache.summary(newer, uploaded: false));
+    await expectLater(deleteShown(), throwsStateError);
+    expect(await pending.read(key), isNotNull);
+    expect(CheckHistoryService.checks.value, hasLength(4));
+    expect(await PersonalProtocolCache.confirmed(newer), isTrue);
+    // Another check becomes the most recent while the dialog is open.
+    final latest = CheckProtocol.fromJson({
+      ...shown.toJson(),
+      'id': 'latest',
+      'createdAt': '2026-12-20T00:00:00.000Z'
+    });
+    await CheckHistoryService.saveLast(latest, retainAll: true);
+    await deleteShown();
+    await CheckHistoryService.load();
+    expect(
+        CheckHistoryService.forScope(ownerUserId: shown.ownerUserId)
+            .map((p) => p.id),
+        ['latest', 'older']);
+    expect(CheckHistoryService.forScope(ownerUserId: 'other-owner').single.id,
+        shown.id);
+    expect(
+        CheckHistoryService.forScope(
+                ownerUserId: shown.ownerUserId, organizationId: 'other-org')
+            .single
+            .id,
+        shown.id);
+    expect(CheckHistoryService.checks.value, hasLength(4));
+    expect(CheckHistoryService.lastCheck.value?.id, latest.id);
+  });
 }
 
 class _FailingStorage extends MockCloudStorage {

@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../domain/check_protocol.dart';
 import 'history_lock_native.dart'
     if (dart.library.js_interop) 'history_lock_web.dart';
+import 'protocol_pending_native.dart'
+    if (dart.library.js_interop) 'protocol_pending_web.dart' as pending;
 
 class CheckHistoryService {
   static const _lastCheckKey = 'last_check_protocol_v1';
@@ -108,13 +110,24 @@ class CheckHistoryService {
       });
 
   static Future<void> _mutate(
-          FutureOr<List<CheckProtocol>> Function(List<CheckProtocol>) change) =>
+          FutureOr<List<CheckProtocol>> Function(List<CheckProtocol>) change,
+          {String? pendingKey}) =>
       _serial(() => withHistoryLock(() async {
-            // Another tab can have committed since this tab last loaded.
-            final current = kIsWeb ? await _readStored() : checks.value;
-            final next = await change(current);
-            await _persist(next);
-            _publish(next);
+            Future<void> apply() async {
+              // Another tab can have committed since this tab last loaded.
+              final current = kIsWeb ? await _readStored() : checks.value;
+              final next = await change(current);
+              await _persist(next);
+              _publish(next);
+            }
+
+            if (pendingKey == null) {
+              await apply();
+            } else {
+              // Keep a concurrent browser retain from writing the payload
+              // between the pending check and the index deletion.
+              await pending.withRetainLock(pendingKey, apply);
+            }
           }));
 
   static List<CheckProtocol> _withLast(
@@ -177,6 +190,31 @@ class CheckHistoryService {
         if (index < 0) throw StateError('Проверка не найдена в истории.');
         return List<CheckProtocol>.of(rows)..[index] = protocol;
       });
+
+  /// Remove only the explicitly selected record in the current scope.
+  static Future<void> deleteProtocol({
+    required String protocolId,
+    required String ownerUserId,
+    String? organizationId,
+  }) {
+    final scope = organizationId?.trim() ?? '';
+    final pendingKey = scope.isEmpty ? '$ownerUserId/$protocolId' : null;
+    return _mutate((rows) async {
+      final index = rows.indexWhere((p) =>
+          p.id == protocolId &&
+          p.ownerUserId == ownerUserId &&
+          p.organizationId == scope);
+      if (index < 0) return rows;
+      final selected = rows[index];
+      // A newer upload can be pending even before the index is updated.
+      if ((selected.localSummary && selected.cloudLocation.isEmpty) ||
+          (pendingKey != null && await pending.read(pendingKey) != null)) {
+        throw StateError(
+            'Проверка ожидает отправки. Сначала завершите отправку.');
+      }
+      return List<CheckProtocol>.of(rows)..removeAt(index);
+    }, pendingKey: pendingKey);
+  }
 
   static Future<void> clearScope({
     required String ownerUserId,

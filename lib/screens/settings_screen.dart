@@ -5750,6 +5750,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           organizationId: widget.organizationAccess.organizationId,
         );
         final protocol = scopedChecks.isEmpty ? null : scopedChecks.first;
+        final pendingUpload = protocol != null &&
+            protocol.localSummary &&
+            protocol.cloudLocation.isEmpty;
         return _settingsPanel(
           title: 'История проверок',
           child: protocol == null
@@ -5770,22 +5773,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Row(children: [
                       const Spacer(),
                       XpBtn(
-                        label: 'Очистить',
+                        label: pendingUpload
+                            ? 'Ожидает отправки'
+                            : 'Удалить проверку',
                         danger: true,
-                        onPressed: () async {
-                          final ok = await xpConfirm(
-                            context,
-                            'Очистить историю?',
-                            'Удалить локальный протокол последней проверки?',
-                          );
-                          if (ok) {
-                            await CheckHistoryService.clearScope(
-                              ownerUserId: widget.historyOwnerId,
-                              organizationId:
-                                  widget.organizationAccess.organizationId,
-                            );
-                          }
-                        },
+                        onPressed: pendingUpload
+                            ? null
+                            : () async {
+                                final ok = await xpConfirm(
+                                  context,
+                                  'Удалить проверку?',
+                                  'Удалить только показанный локальный протокол? Остальная история сохранится.',
+                                );
+                                if (!ok ||
+                                    !mounted ||
+                                    widget.historyOwnerId !=
+                                        protocol.ownerUserId ||
+                                    (widget.organizationAccess.organizationId
+                                                ?.trim() ??
+                                            '') !=
+                                        protocol.organizationId) {
+                                  return;
+                                }
+                                try {
+                                  await CheckHistoryService.deleteProtocol(
+                                    protocolId: protocol.id,
+                                    ownerUserId: widget.historyOwnerId,
+                                    organizationId: widget
+                                        .organizationAccess.organizationId,
+                                  );
+                                } catch (error) {
+                                  if (mounted) {
+                                    await xpDlg(
+                                        this.context,
+                                        'Проверка не удалена',
+                                        error.toString());
+                                  }
+                                }
+                              },
                       ),
                     ]),
                   ],
