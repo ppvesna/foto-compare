@@ -69,5 +69,22 @@ class CompareSettingsService {
     notifier.value = normalized;
   }
 
+  // These fields belong to different sections of the settings screen.
+  static Future<void> resetColorSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(
+        _deltaEdgeToleranceKey, CompareSettings.defaults.deltaEdgeTolerancePx);
+    await load();
+  }
+
+  static Future<void> resetInspectionSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(
+        _fastComparisonKey, CompareSettings.defaults.fastComparisonEnabled);
+    await prefs.setBool(
+        _trimatrixKey, CompareSettings.defaults.trimatrixEnabled);
+    await load();
+  }
+
   static Future<void> reset() => save(CompareSettings.defaults);
 }

@@ -5,10 +5,13 @@ import 'package:photo_compare/capabilities/storage/storage.dart';
 import 'package:photo_compare/features/auth/auth.dart';
 import 'package:photo_compare/features/billing/billing.dart';
 import 'package:photo_compare/features/chat/chat.dart';
+import 'package:photo_compare/features/capture/capture.dart';
+import 'package:photo_compare/features/color_analysis/color_analysis.dart';
 import 'package:photo_compare/features/organization/organization.dart';
 import 'package:photo_compare/screens/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:photo_compare/services/compare_settings_service.dart';
+import 'package:photo_compare/services/calibration_settings_service.dart';
 
 void main() {
   for (final allow in [false, true]) {
@@ -78,6 +81,121 @@ void main() {
     expect(settings.primaryLocation, AssetStorageLocation.googleDrive);
     expect(changed, 1);
     expect(find.text('Облако доступно'), findsOneWidget);
+  });
+
+  testWidgets('reset is scoped to the active settings section', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final scope = StorageSettingsScope.personal('reset-user');
+    final cloud = StorageSettings.defaults.copyWith(
+      primaryLocation: AssetStorageLocation.googleDrive,
+      syncProtocolMetadata: true,
+      syncPreviews: true,
+      syncOriginals: true,
+    );
+    await StorageSettingsService.save(cloud, scope: scope);
+    await CalibrationSettingsService.save(const CalibrationPointSettings(
+        loupeEnabled: false, loupeZoom: 12, magnetMaxShiftPx: 6));
+    await CameraCaptureSettingsService.save(const CameraCaptureSettings(
+        lighting: CameraLighting.d50,
+        opticalFilter: CameraOpticalFilter.polarizer));
+    await ColorMeasurementSettingsService.save(const ColorMeasurementSettings(
+        deltaEFormula: DeltaEFormula.ciede2000,
+        aperture: MeasurementAperture.mm5));
+    await CompareSettingsService.save(const CompareSettings(
+        deltaEdgeTolerancePx: 1,
+        fastComparisonEnabled: true,
+        trimatrixEnabled: true));
+    var storageChanges = 0;
+    Future<void> open(int section) async {
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: SettingsScreen(
+        key: ValueKey(section),
+        initialSection: section,
+        entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+        organizationAccess: OrganizationAccess.personal(),
+        historyOwnerId: 'reset-user',
+        onAccessChanged: () async {},
+        onStorageChanged: () async {
+          storageChanges++;
+        },
+      ))));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> reset() async {
+      await tester.tap(find.text('Сбросить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Да'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> expectCloudAndCameraUnchanged() async {
+      final storage = await StorageSettingsService.load(scope: scope);
+      expect(storage.primaryLocation, cloud.primaryLocation);
+      expect(storage.syncProtocolMetadata, cloud.syncProtocolMetadata);
+      expect(storage.syncPreviews, cloud.syncPreviews);
+      expect(storage.syncOriginals, cloud.syncOriginals);
+      final camera = await CameraCaptureSettingsService.load();
+      expect(camera.lighting, CameraLighting.d50);
+      expect(camera.opticalFilter, CameraOpticalFilter.polarizer);
+      expect(storageChanges, 0);
+    }
+
+    await open(6); // Color resets only formula, aperture and color tolerance.
+    await reset();
+    final color = await ColorMeasurementSettingsService.load();
+    expect(
+        color.deltaEFormula, ColorMeasurementSettings.defaults.deltaEFormula);
+    expect(color.aperture, ColorMeasurementSettings.defaults.aperture);
+    final comparison = await CompareSettingsService.load();
+    expect(comparison.deltaEdgeTolerancePx,
+        CompareSettings.defaults.deltaEdgeTolerancePx);
+    expect(comparison.fastComparisonEnabled, isTrue);
+    expect(comparison.trimatrixEnabled, isTrue);
+    expect((await CalibrationSettingsService.load()).loupeZoom, 12);
+    await expectCloudAndCameraUnchanged();
+    await CompareSettingsService.save(
+        comparison.copyWith(deltaEdgeTolerancePx: 1));
+    await open(5); // Calibration must not reset comparison or storage.
+    await reset();
+    final calibration = await CalibrationSettingsService.load();
+    expect(calibration.loupeEnabled,
+        CalibrationPointSettings.defaults.loupeEnabled);
+    expect(calibration.loupeZoom, CalibrationPointSettings.defaults.loupeZoom);
+    expect(calibration.magnetMaxShiftPx,
+        CalibrationPointSettings.defaults.magnetMaxShiftPx);
+    expect((await CompareSettingsService.load()).deltaEdgeTolerancePx, 1);
+    expect((await CompareSettingsService.load()).trimatrixEnabled, isTrue);
+    await expectCloudAndCameraUnchanged();
+    await open(10); // Inspection resets its switches, not the color tolerance.
+    await reset();
+    final inspection = await CompareSettingsService.load();
+    expect(inspection.deltaEdgeTolerancePx, 1);
+    expect(inspection.fastComparisonEnabled, isFalse);
+    expect(inspection.trimatrixEnabled, isFalse);
+    await expectCloudAndCameraUnchanged();
+    for (final section in [8, 9]) {
+      await open(section);
+      expect(find.text('Сбросить'), findsNothing);
+    }
+    // Only the storage section may deliberately reset its own scope.
+    final otherScope = StorageSettingsScope.personal('other-user');
+    await StorageSettingsService.save(cloud, scope: otherScope);
+    await open(11);
+    await reset();
+    expect((await StorageSettingsService.load(scope: scope)).primaryLocation,
+        AssetStorageLocation.device);
+    expect(
+        (await StorageSettingsService.load(scope: otherScope)).primaryLocation,
+        AssetStorageLocation.googleDrive);
+    expect(storageChanges, 1);
+    expect((await CompareSettingsService.load()).deltaEdgeTolerancePx, 1);
+    expect((await CameraCaptureSettingsService.load()).lighting,
+        CameraLighting.d50);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('inspection saves pixel and Trimatrix switches independently',

@@ -107,8 +107,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _notify = true;
   bool _barcodeEnabled = true;
   bool _barcodeValueMatch = true;
-  String _cameraMode = 'Встроенная камера ноутбука';
-  String _captureResolution = '3840 x 2160';
+  final String _cameraMode = 'Встроенная камера ноутбука';
+  final String _captureResolution = '3840 x 2160';
   String _colorProfile = 'ISO Coated v2 / FOGRA39';
   CalibrationPointSettings _calibrationSettings =
       CalibrationPointSettings.defaults;
@@ -758,8 +758,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                XpBtn(label: 'Сбросить', onPressed: _resetSettings),
-                const SizedBox(width: 8),
+                if (_canResetSection) ...[
+                  XpBtn(label: 'Сбросить', onPressed: _resetSettings),
+                  const SizedBox(width: 8),
+                ],
                 XpBtn(
                   label: 'Сохранить',
                   primary: true,
@@ -5716,29 +5718,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  bool get _canResetSection =>
+      _section == 5 ||
+      _section == 6 ||
+      _section == 10 ||
+      (_section == 11 && _storageScope.type != StorageWorkspaceType.guest);
+
   Future<void> _resetSettings() async {
-    final ok = await xpConfirm(
-        context, 'Сбросить?', 'Вернуть базовые производственные настройки?');
-    if (!ok || !mounted) return;
-    setState(() {
-      _history = true;
-      _notify = true;
-      _barcodeEnabled = true;
-      _barcodeValueMatch = true;
-      _cameraMode = 'Встроенная камера ноутбука';
-      _captureResolution = '3840 x 2160';
-      _colorProfile = 'ISO Coated v2 / FOGRA39';
-      _calibrationSettings = CalibrationPointSettings.defaults;
-      _compareSettings = CompareSettings.defaults;
-      _colorMeasurementSettings = ColorMeasurementSettings.defaults;
-      _cameraCaptureSettings = CameraCaptureSettings.defaults;
-      _storageSettings = StorageSettings.defaultsFor(_storageScope);
-    });
-    await CalibrationSettingsService.reset();
-    await CompareSettingsService.reset();
-    await ColorMeasurementSettingsService.reset();
-    await CameraCaptureSettingsService.reset();
-    await StorageSettingsService.reset(scope: _storageScope);
+    if (!_canResetSection) return;
+    final section = _section;
+    final scope = _storageScope;
+    final ok = await xpConfirm(context, 'Сбросить?',
+        'Вернуть базовые настройки раздела «${_sections[section].title}»? Остальные разделы не изменятся.');
+    if (!ok ||
+        !mounted ||
+        _section != section ||
+        _storageScope.preferencePrefix != scope.preferencePrefix) {
+      return;
+    }
+    try {
+      switch (section) {
+        case 5:
+          await CalibrationSettingsService.reset();
+          if (mounted) {
+            setState(
+                () => _calibrationSettings = CalibrationPointSettings.defaults);
+          }
+        case 6:
+          await ColorMeasurementSettingsService.reset();
+          await CompareSettingsService.resetColorSettings();
+          if (mounted) {
+            setState(() {
+              _colorProfile = 'ISO Coated v2 / FOGRA39';
+              _colorMeasurementSettings = ColorMeasurementSettings.defaults;
+              _compareSettings = _compareSettings.copyWith(
+                  deltaEdgeTolerancePx:
+                      CompareSettings.defaults.deltaEdgeTolerancePx);
+            });
+          }
+        case 10:
+          await CompareSettingsService.resetInspectionSettings();
+          if (mounted) {
+            setState(() {
+              _compareSettings = _compareSettings.copyWith(
+                fastComparisonEnabled:
+                    CompareSettings.defaults.fastComparisonEnabled,
+                trimatrixEnabled: CompareSettings.defaults.trimatrixEnabled,
+              );
+            });
+          }
+        case 11:
+          await StorageSettingsService.reset(scope: scope);
+          if (!mounted ||
+              _storageScope.preferencePrefix != scope.preferencePrefix) {
+            return;
+          }
+          setState(() {
+            _history = true;
+            _notify = true;
+            _storageSettings = StorageSettings.defaultsFor(scope);
+          });
+          await widget.onStorageChanged?.call();
+      }
+    } catch (error) {
+      if (mounted) {
+        await xpDlg(context, 'Настройки не сброшены', error.toString());
+      }
+    }
   }
 
   Widget _lastCheckHistoryGroup() {
