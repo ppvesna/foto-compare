@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:uuid/uuid.dart';
+
 import 'ai_analysis.dart';
 
 class CheckProtocol {
@@ -159,21 +161,35 @@ class CheckProtocol {
   // can carry over the previous comparison's map.
   bool canInheritDifferenceMap(CheckProtocol previous) {
     if (differenceMapDigest != null || previous.differenceMapDigest != null) {
-      return differenceMapDigest != null && differenceMapDigest!.isNotEmpty &&
+      return differenceMapDigest != null &&
+          differenceMapDigest!.isNotEmpty &&
           differenceMapDigest == previous.differenceMapDigest;
     }
     String comparison(CheckProtocol p) {
       final values = p.toJson();
-      for (final key in const ['revision', 'archived', 'inspectionDecision',
-        'inspectionDecisionNote', 'inspectionDecisionAt', 'aiAnalysisPerformed',
-        'aiVerdict', 'aiReport']) {
+      for (final key in const [
+        'revision',
+        'archived',
+        'inspectionDecision',
+        'inspectionDecisionNote',
+        'inspectionDecisionAt',
+        'aiAnalysisPerformed',
+        'aiVerdict',
+        'aiReport'
+      ]) {
         values.remove(key);
       }
       return jsonEncode(values);
     }
+
     return comparison(this) == comparison(previous);
   }
 
+  // Timestamp IDs collide when separate tabs finish in the same millisecond.
+  static String newId() => const Uuid().v4();
+
+  /// Calculates the next number for a snapshot of history. Allocation must be
+  /// performed under the same lock as insertion (CheckHistoryService.saveRetry).
   static int nextAttemptNumber(
       CheckProtocol source, Iterable<CheckProtocol> history) {
     var latest = source.attemptNumber;
@@ -194,7 +210,8 @@ class CheckProtocol {
   Map<String, dynamic> toJson() => {
         'id': id,
         'revision': revision,
-        if (differenceMapDigest != null) 'differenceMapDigest': differenceMapDigest,
+        if (differenceMapDigest != null)
+          'differenceMapDigest': differenceMapDigest,
         'attemptNumber': attemptNumber,
         'sampleKey': sampleKey,
         'archived': archived,

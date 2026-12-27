@@ -2296,15 +2296,21 @@ class _CompareScreenState extends State<CompareScreen> {
     final referenceId = _activeReferenceId ?? '';
     final jobNumber = _currentJobNumber;
     final repeat = _repeatSample;
+    final personalRetry = !replacingCurrent &&
+        repeat != null &&
+        repeat.attempts.isEmpty &&
+        widget.organizationAccess.organizationId == null;
     final sampleNumber = replacingCurrent
         ? _activeProtocolSampleNo!
         : repeat?.sampleNo ?? _nextSampleNumberFor(minValue: _sampleNo);
-    final sampleImageId = replacingCurrent
-        ? _activeProtocolSampleImageId!
-        : '$_currentJobId-sample-$sampleNumber-${now.millisecondsSinceEpoch}';
     final protocolId = replacingCurrent
         ? _activeProtocolId!
-        : now.millisecondsSinceEpoch.toString();
+        : widget.organizationAccess.organizationId == null
+            ? CheckProtocol.newId()
+            : now.millisecondsSinceEpoch.toString();
+    final sampleImageId = replacingCurrent
+        ? _activeProtocolSampleImageId!
+        : '$_currentJobId-sample-$sampleNumber-$protocolId';
     final decision =
         replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
     var protocol = CheckProtocol(
@@ -2327,11 +2333,13 @@ class _CompareScreenState extends State<CompareScreen> {
               ? 1
               : repeat.attempts.isNotEmpty
                   ? repeat.attempts.last.attemptNumber + 1
-                  : CheckProtocol.nextAttemptNumber(repeat.protocol!, [
-                      ..._personalCloudProtocols,
-                      ..._personalPendingProtocols,
-                      ...CheckHistoryService.checks.value
-                    ]),
+                  : personalRetry
+                      ? repeat.protocol!.attemptNumber + 1
+                      : CheckProtocol.nextAttemptNumber(repeat.protocol!, [
+                          ..._personalCloudProtocols,
+                          ..._personalPendingProtocols,
+                          ...CheckHistoryService.checks.value
+                        ]),
       comparisonParameters: replacingCurrent &&
               _currentProtocol?.comparisonParameters.isNotEmpty == true
           ? _currentProtocol!.comparisonParameters
@@ -2420,7 +2428,7 @@ class _CompareScreenState extends State<CompareScreen> {
         );
       }
     }
-    if (mounted) {
+    if (mounted && !personalRetry) {
       setState(() {
         _sampleNo = sampleNumber;
         _currentProtocol = protocol;
@@ -2430,23 +2438,41 @@ class _CompareScreenState extends State<CompareScreen> {
     if (widget.organizationAccess.organizationId == null) {
       final settings =
           await StorageSettingsService.load(scope: widget.storageSettingsScope);
-      if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
-        cloudManaged = true;
-        protocol = await PersonalProtocolCache.retain(protocol,
+      cloudManaged =
+          settings.primaryLocation == AssetStorageLocation.googleDrive;
+    }
+    Future<CheckProtocol> retainProtocol(CheckProtocol p) =>
+        PersonalProtocolCache.retain(p,
             reference: refImage,
             sample: cmpImage,
             preview: r.diffL3,
             metadataEdit:
                 aiProtocolId == null ? null : PersonalProtocolMetadataEdit.ai);
-      }
+    final retainAll = widget.protocolCloudRepository is PersonalProtocolArchive;
+    if (personalRetry) {
+      protocol = await CheckHistoryService.saveRetry(protocol,
+          source: repeat.protocol!,
+          knownHistory: [
+            ..._personalCloudProtocols,
+            ..._personalPendingProtocols
+          ],
+          retainAll: retainAll,
+          prepareIndex: cloudManaged
+              ? (allocated) async => PersonalProtocolCache.summary(
+                  await retainProtocol(allocated),
+                  uploaded: false)
+              : null);
+    } else {
+      if (cloudManaged) protocol = await retainProtocol(protocol);
+      await CheckHistoryService.saveLast(
+          cloudManaged
+              ? PersonalProtocolCache.summary(protocol, uploaded: false)
+              : protocol,
+          retainAll: retainAll);
     }
-    await CheckHistoryService.saveLast(
-        cloudManaged
-            ? PersonalProtocolCache.summary(protocol, uploaded: false)
-            : protocol,
-        retainAll: widget.protocolCloudRepository is PersonalProtocolArchive);
     if (mounted) {
       setState(() {
+        _sampleNo = sampleNumber;
         _currentProtocol = protocol;
         if (cloudManaged) {
           _personalPendingProtocols = [

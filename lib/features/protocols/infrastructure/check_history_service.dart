@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -65,14 +66,16 @@ class CheckHistoryService {
         .toList(growable: false);
   }
 
-  static Future<List<CheckProtocol>> _readStored({bool recoverLegacy = false}) async {
+  static Future<List<CheckProtocol>> _readStored(
+      {bool recoverLegacy = false}) async {
     final prefs = await SharedPreferences.getInstance();
     if (kIsWeb) await prefs.reload();
     final listRaw = prefs.getString(_checksKey);
     if (listRaw != null && listRaw.isNotEmpty) {
       try {
         return (jsonDecode(listRaw) as List)
-            .map((item) => CheckProtocol.fromJson(Map<String, dynamic>.from(item as Map)))
+            .map((item) =>
+                CheckProtocol.fromJson(Map<String, dynamic>.from(item as Map)))
             .toList();
       } catch (_) {
         // Loading can recover the legacy last record. A mutation must never
@@ -83,7 +86,10 @@ class CheckHistoryService {
     final raw = prefs.getString(_lastCheckKey);
     if (raw == null || raw.isEmpty) return [];
     try {
-      return [CheckProtocol.fromJson(Map<String, dynamic>.from(jsonDecode(raw) as Map))];
+      return [
+        CheckProtocol.fromJson(
+            Map<String, dynamic>.from(jsonDecode(raw) as Map))
+      ];
     } catch (_) {
       if (!recoverLegacy) rethrow;
       return [];
@@ -102,30 +108,61 @@ class CheckHistoryService {
       });
 
   static Future<void> _mutate(
-          List<CheckProtocol> Function(List<CheckProtocol>) change) =>
+          FutureOr<List<CheckProtocol>> Function(List<CheckProtocol>) change) =>
       _serial(() => withHistoryLock(() async {
             // Another tab can have committed since this tab last loaded.
             final current = kIsWeb ? await _readStored() : checks.value;
-            final next = change(current);
+            final next = await change(current);
             await _persist(next);
             _publish(next);
           }));
 
+  static List<CheckProtocol> _withLast(
+      List<CheckProtocol> rows, CheckProtocol protocol,
+      {required bool retainAll}) {
+    bool sameScope(CheckProtocol candidate) =>
+        candidate.ownerUserId == protocol.ownerUserId &&
+        candidate.organizationId == protocol.organizationId;
+    final candidates = rows.where(
+      (candidate) => sameScope(candidate) && candidate.id != protocol.id,
+    );
+    return [
+      protocol,
+      ...(retainAll ? candidates : candidates.take(29)),
+      ...rows.where((candidate) => !sameScope(candidate)),
+    ];
+  }
+
   static Future<void> saveLast(CheckProtocol protocol,
           {bool retainAll = false}) =>
-      _mutate((rows) {
-        bool sameScope(CheckProtocol candidate) =>
-            candidate.ownerUserId == protocol.ownerUserId &&
-            candidate.organizationId == protocol.organizationId;
-        final candidates = rows.where(
-          (candidate) => sameScope(candidate) && candidate.id != protocol.id,
-        );
-        return [
-          protocol,
-          ...(retainAll ? candidates : candidates.take(29)),
-          ...rows.where((candidate) => !sameScope(candidate)),
-        ];
+      _mutate((rows) => _withLast(rows, protocol, retainAll: retainAll));
+
+  /// Allocate and insert a personal retry in one history transaction. The
+  /// optional preparation saves the numbered full payload before indexing it.
+  static Future<CheckProtocol> saveRetry(CheckProtocol draft,
+      {required CheckProtocol source,
+      Iterable<CheckProtocol> knownHistory = const [],
+      bool retainAll = false,
+      Future<CheckProtocol> Function(CheckProtocol)? prepareIndex}) async {
+    late CheckProtocol allocated;
+    await _mutate((rows) async {
+      if (rows.any((p) =>
+          p.ownerUserId == draft.ownerUserId &&
+          p.organizationId == draft.organizationId &&
+          p.id == draft.id)) {
+        throw StateError('ID повторной проверки уже существует.');
+      }
+      allocated = CheckProtocol.fromJson({
+        ...draft.toJson(),
+        'attemptNumber':
+            CheckProtocol.nextAttemptNumber(source, [...knownHistory, ...rows]),
       });
+      final index =
+          prepareIndex == null ? allocated : await prepareIndex(allocated);
+      return _withLast(rows, index, retainAll: retainAll);
+    });
+    return allocated;
+  }
 
   static Future<void> clearLast() => _serial(() => withHistoryLock(() async {
         await _persist(const []);

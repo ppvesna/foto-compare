@@ -13,6 +13,7 @@ import 'package:web/web.dart' as web;
 import 'package:photo_compare/features/protocols/domain/ai_analysis.dart';
 import 'package:photo_compare/features/protocols/domain/check_protocol.dart';
 import 'package:photo_compare/features/protocols/infrastructure/check_history_service.dart';
+import 'package:photo_compare/features/protocols/infrastructure/history_lock_web.dart';
 import 'package:photo_compare/features/protocols/infrastructure/personal_protocol_cache.dart';
 import 'package:photo_compare/features/protocols/infrastructure/protocol_pending_web.dart'
     as pending;
@@ -106,20 +107,80 @@ Future<void> _assertMergedMetadata(String id) async {
       'Originals lost');
 }
 
+const _retrySampleKey = 'retry-job/7';
+
+CheckProtocol _retrySource() => CheckProtocol.fromJson({
+      ..._protocol(1, id: 'retry-source').toJson(),
+      'jobId': 'retry-job',
+      'sampleNo': 7,
+      'sampleKey': _retrySampleKey,
+    });
+
+Future<CheckProtocol> _createRetry(bool tabA) async {
+  final source = _retrySource();
+  final id = CheckProtocol.newId();
+  // Deliberately use the same source, timestamp and provisional attempt in A/B.
+  final draft = CheckProtocol.fromJson({
+    ...source.toJson(),
+    'id': id,
+    'sampleImageId': 'retry-job-sample-7-$id',
+    'attemptNumber': source.attemptNumber + 1,
+    'verdict': tabA ? 'A' : 'B',
+  });
+  return CheckHistoryService.saveRetry(draft,
+      source: source,
+      retainAll: true,
+      prepareIndex: (allocated) async => PersonalProtocolCache.summary(
+          await PersonalProtocolCache.retain(allocated,
+              reference: _reference,
+              sample: tabA ? _sample : Uint8List.fromList([41, 42]),
+              preview: _preview),
+          uploaded: false));
+}
+
+Future<void> _assertRetries() async {
+  await _reloadHistory();
+  final rows = CheckHistoryService.forScope(ownerUserId: 'two-tabs-owner')
+      .where((p) => p.sampleKey == _retrySampleKey)
+      .toList();
+  _check(rows.length == 3 && rows.map((p) => p.id).toSet().length == 3,
+      'Source or retry lost / duplicate IDs');
+  _check(rows.map((p) => p.attemptNumber).toSet().containsAll([1, 2, 3]),
+      'Duplicate attempt number');
+  final retries = rows.where((p) => p.id != 'retry-source').toList();
+  _check(retries.map((p) => p.sampleImageId).toSet().length == 2,
+      'Duplicate sample image ID');
+  final hydrated =
+      await Future.wait(retries.map(PersonalProtocolCache.hydrate));
+  _check(hydrated.map((p) => p.verdict).toSet().containsAll(['A', 'B']),
+      'One retry payload was overwritten');
+  for (final p in hydrated) {
+    final index = retries.singleWhere((r) => r.id == p.id);
+    _check(index.attemptNumber == p.attemptNumber,
+        'Pending/index number mismatch');
+    final raw = await pending.read('two-tabs-owner/${p.id}');
+    final data = jsonDecode(raw!) as Map;
+    _check(
+        data['sample'] == base64Encode(p.verdict == 'A' ? _sample : [41, 42]),
+        'Retry source image was overwritten');
+  }
+}
+
 // Observe the actual lock queue rather than relying on timing between tabs.
-Future<void> _waitForRetainRequests(String key, int count) async {
+Future<void> _waitForRetainRequests(String key, int count) =>
+    _waitForLockRequests('trimatrix.pending-check:$key', count);
+
+Future<void> _waitForLockRequests(String name, int count) async {
   final deadline = DateTime.now().add(const Duration(seconds: 10));
   while (DateTime.now().isBefore(deadline)) {
     final snapshot = await web.window.navigator.locks.query().toDart;
-    if (snapshot.pending.toDart
-            .where((lock) => lock.name == 'trimatrix.pending-check:$key')
-            .length ==
+    if (snapshot.pending.toDart.where((lock) => lock.name == name).length ==
         count) {
       return;
     }
     await Future<void>.delayed(const Duration(milliseconds: 10));
   }
-  throw StateError('Expected $count contenders for $key');
+  throw StateError('Expected $count contenders for $name');
 }
 
 void _check(bool condition, String message) {
@@ -213,6 +274,8 @@ void _startTabB() {
     unawaited(() async {
       Object? failure;
       int? revision;
+      String? retryId;
+      int? attemptNumber;
       try {
         switch (message['action']) {
           case 'load-history':
@@ -227,6 +290,12 @@ void _startTabB() {
                     rows.any((p) => p.id == 'tab-a') &&
                     rows.any((p) => p.id == 'tab-b' && p.revision == 2),
                 'History lost a row or update: ${rows.map((p) => p.id).toList()}');
+          case 'create-retry':
+            final saved = await _createRetry(false);
+            retryId = saved.id;
+            attemptNumber = saved.attemptNumber;
+          case 'assert-retries':
+            await _assertRetries();
           case 'retain-decision':
             revision =
                 (await _retainMetadata(message['protocolId'] as String, false))
@@ -299,6 +368,8 @@ void _startTabB() {
         'kind': 'reply',
         'id': message['id'],
         if (revision != null) 'revision': revision,
+        if (retryId != null) 'retryId': retryId,
+        if (attemptNumber != null) 'attemptNumber': attemptNumber,
         if (failure != null) 'error': failure
       }).toJS);
     }());
@@ -413,6 +484,37 @@ Future<void> main() async {
       results.add(
           'Concurrent AI + blocked decision survive tab reload (AI first: $aiFirst)');
     }
+    // Two actual documents start retries of the same sample from revision 1.
+    await _seed(_retrySource());
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final gate = withHistoryLock(() async {
+      entered.complete();
+      await release.future;
+    });
+    await entered.future;
+    final retryA = _createRetry(true);
+    final retryB = peer.call('create-retry');
+    try {
+      await _waitForLockRequests('trimatrix.check_protocols_v2', 2);
+    } finally {
+      release.complete();
+      await gate;
+    }
+    final a = await retryA;
+    final b = await retryB;
+    _check(
+        a.id != b['retryId'] &&
+            {a.attemptNumber, b['attemptNumber']}.containsAll([2, 3]),
+        'Concurrent retries did not receive distinct IDs and numbers');
+    await _assertRetries();
+    peer.ready = Completer<void>();
+    peer.channel
+        .postMessage(jsonEncode({'kind': 'request', 'action': 'reload'}).toJS);
+    await peer.ready.future.timeout(const Duration(seconds: 20));
+    await peer.call('assert-retries');
+    results.add(
+        'Concurrent retries of one sample keep unique IDs, attempts 2/3 and both originals after reload');
     await http.post(Uri.base.resolve('/report'),
         body: jsonEncode({'passed': true, 'tests': results}));
   } catch (e, s) {
