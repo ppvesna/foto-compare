@@ -3,6 +3,35 @@ import 'dart:convert';
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 
+// The local Dart queue cannot serialize independent documents. Keep the
+// entire read/merge/write under one origin-wide, per-check Web Lock.
+Future<T> withRetainLock<T>(String key, Future<T> Function() action) async {
+  final locks = web.window.navigator.locks;
+  if ((locks as JSAny?).isUndefinedOrNull) {
+    throw StateError(
+        'Для сохранения проверок откройте приложение по HTTPS или на localhost в браузере с поддержкой Web Locks.');
+  }
+  late T result;
+  AsyncError? failure;
+  Future<void> runAction() async {
+    try {
+      result = await action();
+    } catch (error, stack) {
+      failure = AsyncError(error, stack);
+    }
+  }
+
+  await locks
+      .request('trimatrix.pending-check:$key',
+          ((web.Lock _) => runAction().toJS).toJS)
+      .toDart;
+  final caught = failure;
+  if (caught != null) {
+    Error.throwWithStackTrace(caught.error, caught.stackTrace);
+  }
+  return result;
+}
+
 Future<web.IDBDatabase> _open() async {
   final done = Completer<web.IDBDatabase>();
   final request = web.window.indexedDB.open('trimatrix_pending_checks_v1', 1);

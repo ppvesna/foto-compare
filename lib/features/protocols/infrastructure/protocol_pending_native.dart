@@ -2,6 +2,10 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:path_provider/path_provider.dart';
 
+// Native access is already serialized by PersonalProtocolCache's local lock.
+Future<T> withRetainLock<T>(String key, Future<T> Function() action) =>
+    action();
+
 Future<File> _file(String key) async {
   final root = await getApplicationSupportDirectory();
   final directory = Directory('${root.path}/pending-checks');

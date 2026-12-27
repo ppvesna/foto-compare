@@ -6,42 +6,71 @@ import 'check_history_service.dart';
 import 'protocol_pending_native.dart'
     if (dart.library.js_interop) 'protocol_pending_web.dart' as pending;
 
+enum PersonalProtocolMetadataEdit { ai, decision }
+
 /// Originals stay here until the cloud save commits. Only a small index remains afterwards.
 class PersonalProtocolCache {
   static String _key(CheckProtocol p) => '${p.ownerUserId}/${p.id}';
   static final _locks = <String, Future<void>>{};
-  static Future<void> _locked(CheckProtocol p, Future<void> Function() action) {
+  static Future<T> _locked<T>(CheckProtocol p, Future<T> Function() action,
+      {bool acrossTabs = false}) {
     final task = (_locks[_key(p)] ?? Future<void>.value())
         .catchError((Object _) {})
-        .then((_) => action());
-    _locks[_key(p)] = task;
+        .then((_) =>
+            acrossTabs ? pending.withRetainLock(_key(p), action) : action());
+    final barrier = task.then<void>((_) {});
+    _locks[_key(p)] = barrier;
     void release() {
-      if (identical(_locks[_key(p)], task)) _locks.remove(_key(p));
+      if (identical(_locks[_key(p)], barrier)) _locks.remove(_key(p));
     }
 
-    task.then<void>((_) => release(),
+    barrier.then<void>((_) => release(),
         onError: (Object _, StackTrace __) => release());
     return task;
   }
 
-  static Future<void> retain(CheckProtocol protocol,
-          {Uint8List? reference, Uint8List? sample, Uint8List? preview}) =>
+  static Future<CheckProtocol> retain(CheckProtocol protocol,
+          {Uint8List? reference,
+          Uint8List? sample,
+          Uint8List? preview,
+          PersonalProtocolMetadataEdit? metadataEdit}) =>
       _locked(protocol, () async {
         final old = await pending.read(_key(protocol));
         final data = old == null
             ? <String, dynamic>{}
             : Map<String, dynamic>.from(jsonDecode(old) as Map);
-        if (preview == null && data['preview'] != null) {
+        if (old != null) {
           final previous = CheckProtocol.fromJson(
               Map<String, dynamic>.from(data['protocol'] as Map));
-          if (!protocol.canInheritDifferenceMap(previous)) data.remove('preview');
+          // Metadata edits carry only their own field group. A concurrent edit
+          // may already have written the other group at the same revision.
+          if (metadataEdit != null &&
+              previous.revision >= protocol.revision - 1) {
+            final fields = metadataEdit == PersonalProtocolMetadataEdit.ai
+                ? ['aiAnalysisPerformed', 'aiVerdict', 'aiReport']
+                : [
+                    'inspectionDecision',
+                    'inspectionDecisionNote',
+                    'inspectionDecisionAt'
+                  ];
+            final incoming = protocol.toJson();
+            protocol = CheckProtocol.fromJson({
+              ...previous.toJson(),
+              'revision': previous.revision + 1,
+              for (final field in fields) field: incoming[field],
+            });
+          }
+          if (preview == null && !protocol.canInheritDifferenceMap(previous)) {
+            data.remove('preview');
+          }
         }
         data['protocol'] = protocol.toJson();
         if (reference != null) data['reference'] = base64Encode(reference);
         if (sample != null) data['sample'] = base64Encode(sample);
         if (preview != null) data['preview'] = base64Encode(preview);
         await pending.write(_key(protocol), jsonEncode(data));
-      });
+        return protocol;
+      }, acrossTabs: true);
 
   static CheckProtocol summary(CheckProtocol p, {bool uploaded = true}) =>
       CheckProtocol(
@@ -91,7 +120,8 @@ class PersonalProtocolCache {
     return encoded == null ? null : base64Decode(encoded);
   }
 
-  static Future<void> confirmed(CheckProtocol protocol) =>
+  /// True only when the acknowledged upload leaves no pending payload.
+  static Future<bool> confirmed(CheckProtocol protocol) =>
       _locked(protocol, () async {
         final current = CheckHistoryService.checks.value
             .where((p) =>
@@ -118,9 +148,12 @@ class PersonalProtocolCache {
                   (jsonDecode(latest) as Map)['protocol'] as Map));
               await CheckHistoryService.updateProtocol(
                   summary(newer, uploaded: false));
+              return false;
             }
           }
+          return true;
         }
+        return raw == null;
       });
 
   static Future<void> resend(

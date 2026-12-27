@@ -47,6 +47,81 @@ CheckProtocol _protocol(int revision, {String id = 'two-tabs-check'}) =>
           : null,
     );
 
+Future<CheckProtocol> _retainMetadata(String id, bool ai) async {
+  // Both independent tabs deliberately edit the same revision-1 snapshot.
+  final base = _protocol(1, id: id);
+  final edit = ai
+      ? CheckProtocol.fromJson({
+          ...base.toJson(),
+          'revision': 2,
+          'aiAnalysisPerformed': true,
+          'aiVerdict': 'Warning',
+          'aiReport': const AiAnalysis(
+              verdict: 'Warning',
+              score: 85,
+              summary: 'Concurrent AI from A',
+              issues: [],
+              recommendations: []).toJson(),
+        })
+      : CheckProtocol.fromJson({
+          ...base.toJson(),
+          'revision': 2,
+          'inspectionDecision': 'blocked',
+          'inspectionDecisionNote': 'Ink defect',
+          'inspectionDecisionAt': '2026-12-19T10:00:00.000Z',
+        });
+  final saved = await PersonalProtocolCache.retain(edit,
+      metadataEdit: ai
+          ? PersonalProtocolMetadataEdit.ai
+          : PersonalProtocolMetadataEdit.decision);
+  await CheckHistoryService.saveLast(
+      PersonalProtocolCache.summary(saved, uploaded: false),
+      retainAll: true);
+  return saved;
+}
+
+Future<void> _assertMergedMetadata(String id) async {
+  await _reloadHistory();
+  final index = CheckHistoryService.forScope(ownerUserId: 'two-tabs-owner')
+      .singleWhere((p) => p.id == id);
+  final merged = await PersonalProtocolCache.hydrate(index);
+  _check(merged.revision == 3,
+      'Expected merged revision 3, got ${merged.revision}');
+  _check(
+      merged.aiAnalysisPerformed &&
+          merged.aiVerdict == 'Warning' &&
+          merged.aiReport?.summary == 'Concurrent AI from A',
+      'Concurrent AI lost');
+  _check(
+      merged.inspectionDecision == 'blocked' &&
+          merged.inspectionDecisionNote == 'Ink defect' &&
+          merged.inspectionDecisionAt == DateTime.utc(2026, 12, 19, 10),
+      'Concurrent decision lost');
+  final raw = await pending.read('two-tabs-owner/$id');
+  final data = jsonDecode(raw!) as Map;
+  _check(
+      data['reference'] == base64Encode(_reference) &&
+          data['sample'] == base64Encode(_sample) &&
+          data['preview'] == base64Encode(_preview),
+      'Originals lost');
+}
+
+// Observe the actual lock queue rather than relying on timing between tabs.
+Future<void> _waitForRetainRequests(String key, int count) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 10));
+  while (DateTime.now().isBefore(deadline)) {
+    final snapshot = await web.window.navigator.locks.query().toDart;
+    if (snapshot.pending.toDart
+            .where((lock) => lock.name == 'trimatrix.pending-check:$key')
+            .length ==
+        count) {
+      return;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+  throw StateError('Expected $count contenders for $key');
+}
+
 void _check(bool condition, String message) {
   if (!condition) throw StateError(message);
 }
@@ -114,13 +189,17 @@ class _Peer {
       }
     }).toJS;
   }
-  Future<void> call(String action) async {
+  Future<Map<String, dynamic>> call(String action, {String? protocolId}) async {
     final id = ++_next;
     final done = Completer<Map<String, dynamic>>();
     _requests[id] = done;
-    channel.postMessage(
-        jsonEncode({'kind': 'request', 'id': id, 'action': action}).toJS);
-    await done.future.timeout(const Duration(seconds: 20));
+    channel.postMessage(jsonEncode({
+      'kind': 'request',
+      'id': id,
+      'action': action,
+      if (protocolId != null) 'protocolId': protocolId
+    }).toJS);
+    return done.future.timeout(const Duration(seconds: 20));
   }
 }
 
@@ -133,6 +212,7 @@ void _startTabB() {
     if (message['kind'] != 'request') return;
     unawaited(() async {
       Object? failure;
+      int? revision;
       try {
         switch (message['action']) {
           case 'load-history':
@@ -147,6 +227,12 @@ void _startTabB() {
                     rows.any((p) => p.id == 'tab-a') &&
                     rows.any((p) => p.id == 'tab-b' && p.revision == 2),
                 'History lost a row or update: ${rows.map((p) => p.id).toList()}');
+          case 'retain-decision':
+            revision =
+                (await _retainMetadata(message['protocolId'] as String, false))
+                    .revision;
+          case 'assert-merged-metadata':
+            await _assertMergedMetadata(message['protocolId'] as String);
           case 'save-v2':
             final newer = _protocol(2);
             await PersonalProtocolCache.retain(newer,
@@ -212,6 +298,7 @@ void _startTabB() {
       channel.postMessage(jsonEncode({
         'kind': 'reply',
         'id': message['id'],
+        if (revision != null) 'revision': revision,
         if (failure != null) 'error': failure
       }).toJS);
     }());
@@ -284,6 +371,48 @@ Future<void> main() async {
         'Ordinary confirmation did not compact index');
     results
         .add('Ordinary confirmation of the current revision clears the queue');
+    for (final aiFirst in [true, false]) {
+      final id = 'metadata-race-$aiFirst';
+      final key = 'two-tabs-owner/$id';
+      await _seed(_protocol(1, id: id));
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      // Queue both real retain calls behind a held lock, in a known order.
+      final gate = pending.withRetainLock(key, () async {
+        entered.complete();
+        await release.future;
+      });
+      await entered.future;
+      late Future<CheckProtocol> ai;
+      late Future<Map<String, dynamic>> decision;
+      try {
+        if (aiFirst) {
+          ai = _retainMetadata(id, true);
+          await _waitForRetainRequests(key, 1);
+          decision = peer.call('retain-decision', protocolId: id);
+        } else {
+          decision = peer.call('retain-decision', protocolId: id);
+          await _waitForRetainRequests(key, 1);
+          ai = _retainMetadata(id, true);
+        }
+        await _waitForRetainRequests(key, 2);
+      } finally {
+        release.complete();
+        await gate;
+      }
+      _check((await ai).revision == (aiFirst ? 2 : 3),
+          'Unexpected AI write order');
+      _check((await decision)['revision'] == (aiFirst ? 3 : 2),
+          'Unexpected decision write order');
+      await _assertMergedMetadata(id);
+      peer.ready = Completer<void>();
+      peer.channel.postMessage(
+          jsonEncode({'kind': 'request', 'action': 'reload'}).toJS);
+      await peer.ready.future.timeout(const Duration(seconds: 20));
+      await peer.call('assert-merged-metadata', protocolId: id);
+      results.add(
+          'Concurrent AI + blocked decision survive tab reload (AI first: $aiFirst)');
+    }
     await http.post(Uri.base.resolve('/report'),
         body: jsonEncode({'passed': true, 'tests': results}));
   } catch (e, s) {

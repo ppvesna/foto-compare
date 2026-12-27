@@ -271,6 +271,7 @@ class _CompareScreenState extends State<CompareScreen> {
   String? _activeProtocolSampleImageId;
   int? _activeProtocolSampleNo;
   CheckProtocol? _currentProtocol;
+  Future<void> _protocolWriteQueue = Future<void>.value();
   Future<void> _cloudProtocolSyncQueue = Future<void>.value();
   List<CheckProtocol> _personalCloudProtocols = [];
   List<CheckProtocol> _personalPendingProtocols = [];
@@ -1548,7 +1549,7 @@ class _CompareScreenState extends State<CompareScreen> {
           enterprise: widget.entitlements.plan == PlanTier.enterprise);
       if (!mounted || _activeProtocolId != protocolId) return;
       setState(() => _aiResult = analysis);
-      await _saveCheckResult();
+      await _saveCheckResult(aiProtocolId: protocolId);
     } catch (e) {
       if (mounted && _activeProtocolId == protocolId) {
         xpDlg(context, 'Ошибка AI', e.toString());
@@ -2266,7 +2267,21 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   // ── Сохранить локальный протокол последней проверки ──
-  Future<void> _saveCheckResult() async {
+  Future<void> _queueProtocolWrite(Future<void> Function() write) {
+    final task =
+        _protocolWriteQueue.catchError((Object _) {}).then((_) => write());
+    _protocolWriteQueue = task;
+    return task;
+  }
+
+  Future<void> _saveCheckResult({String? aiProtocolId}) => _queueProtocolWrite(
+      () => _saveCheckResultNow(aiProtocolId: aiProtocolId));
+
+  Future<void> _saveCheckResultNow({String? aiProtocolId}) async {
+    if (!mounted ||
+        (aiProtocolId != null && _activeProtocolId != aiProtocolId)) {
+      return;
+    }
     if (!_allows(ProductCapability.protocolHistory) &&
         widget.inspectionUnit == null) {
       return;
@@ -2292,10 +2307,13 @@ class _CompareScreenState extends State<CompareScreen> {
         : now.millisecondsSinceEpoch.toString();
     final decision =
         replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
-    final protocol = CheckProtocol(
+    var protocol = CheckProtocol(
       id: protocolId,
       differenceMapDigest: widget.organizationAccess.organizationId != null
-          ? null : r.diffL3 == null ? '' : sha256.convert(r.diffL3!).toString(),
+          ? null
+          : r.diffL3 == null
+              ? ''
+              : sha256.convert(r.diffL3!).toString(),
       revision: replacingCurrent ? (_currentProtocol?.revision ?? 1) + 1 : 1,
       executorName: widget.executorName,
       sampleKey: replacingCurrent
@@ -2360,6 +2378,17 @@ class _CompareScreenState extends State<CompareScreen> {
       inspectionDecisionAt: _inspectionDecisionAt,
       stages: _checkProtocolStages(r),
     );
+    if (aiProtocolId != null &&
+        widget.organizationAccess.organizationId == null &&
+        _currentProtocol != null) {
+      protocol = CheckProtocol.fromJson({
+        ..._currentProtocol!.toJson(),
+        'revision': _currentProtocol!.revision + 1,
+        'aiAnalysisPerformed': protocol.aiAnalysisPerformed,
+        'aiVerdict': protocol.aiVerdict,
+        'aiReport': protocol.aiReport?.toJson(),
+      });
+    }
     final refImage = _refImg;
     final cmpImage = _cmpImg;
     final uploadedReference = _savedReferences
@@ -2403,8 +2432,12 @@ class _CompareScreenState extends State<CompareScreen> {
           await StorageSettingsService.load(scope: widget.storageSettingsScope);
       if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
         cloudManaged = true;
-        await PersonalProtocolCache.retain(protocol,
-            reference: refImage, sample: cmpImage, preview: r.diffL3);
+        protocol = await PersonalProtocolCache.retain(protocol,
+            reference: refImage,
+            sample: cmpImage,
+            preview: r.diffL3,
+            metadataEdit:
+                aiProtocolId == null ? null : PersonalProtocolMetadataEdit.ai);
       }
     }
     await CheckHistoryService.saveLast(
@@ -2412,6 +2445,17 @@ class _CompareScreenState extends State<CompareScreen> {
             ? PersonalProtocolCache.summary(protocol, uploaded: false)
             : protocol,
         retainAll: widget.protocolCloudRepository is PersonalProtocolArchive);
+    if (mounted) {
+      setState(() {
+        _currentProtocol = protocol;
+        if (cloudManaged) {
+          _personalPendingProtocols = [
+            protocol,
+            ..._personalPendingProtocols.where((p) => p.id != protocol.id)
+          ];
+        }
+      });
+    }
     _cloudProtocolSyncQueue =
         _cloudProtocolSyncQueue.catchError((Object _) {}).then(
               (_) => _syncProtocolToCloud(
@@ -2466,9 +2510,12 @@ class _CompareScreenState extends State<CompareScreen> {
       );
       if (widget.organizationAccess.organizationId == null &&
           settings.primaryLocation == AssetStorageLocation.googleDrive) {
+        var confirmed = false;
         try {
-          await PersonalProtocolCache.confirmed(protocol);
-          if (settings.syncOriginals && uploadedReference != null) {
+          confirmed = await PersonalProtocolCache.confirmed(protocol);
+          if (confirmed &&
+              settings.syncOriginals &&
+              uploadedReference != null) {
             await _references.releaseUnboundCopy(uploadedReference);
           }
         } catch (e) {
@@ -2480,9 +2527,18 @@ class _CompareScreenState extends State<CompareScreen> {
               protocol,
               ..._personalCloudProtocols.where((p) => p.id != protocol.id)
             ];
-            _cloudSaveState[protocol.id] = 'Google Drive ✓';
-            _personalPendingProtocols.removeWhere((p) => p.id == protocol.id);
+            if (confirmed) {
+              _personalPendingProtocols.removeWhere((p) =>
+                  p.id == protocol.id && p.revision <= protocol.revision);
+            }
+            confirmed = confirmed && !_hasPendingPersonalProtocol(protocol.id);
+            _cloudSaveState[protocol.id] =
+                confirmed ? 'Google Drive ✓' : 'На устройстве';
           });
+        }
+        if (!confirmed) {
+          _setCompareStatus('Последняя версия протокола ожидает отправки.');
+          return;
         }
       } else if (mounted) {
         setState(() => _cloudSaveState[protocol.id] = 'Облако ✓');
@@ -5161,6 +5217,27 @@ class _CompareScreenState extends State<CompareScreen> {
     );
   }
 
+  bool _hasPendingPersonalProtocol(String id) =>
+      _personalPendingProtocols.any((p) => p.id == id) ||
+      CheckHistoryService.forScope(ownerUserId: widget.historyOwnerId)
+          .any((p) => p.id == id && p.localSummary && p.cloudLocation.isEmpty);
+
+  String _personalCloudStatus(CheckProtocol? protocol) {
+    if (protocol == null) return 'На устройстве';
+    final status = _cloudSaveState[protocol.id];
+    if (_hasPendingPersonalProtocol(protocol.id)) {
+      return status == 'Отправляется…' || status == 'Ошибка отправки'
+          ? status!
+          : 'На устройстве';
+    }
+    final uploaded = protocol.cloudLocation.isNotEmpty ||
+        _personalCloudProtocols
+            .any((p) => p.id == protocol.id && p.revision >= protocol.revision);
+    // An older success label must not leak onto a newly revised row.
+    if (status == 'Google Drive ✓' && !uploaded) return 'На устройстве';
+    return status ?? (uploaded ? 'Google Drive ✓' : 'На устройстве');
+  }
+
   List<CheckProtocol> _protocolsForCurrentJob(
     List<CheckProtocol> protocols,
   ) {
@@ -5521,13 +5598,7 @@ class _CompareScreenState extends State<CompareScreen> {
                         ),
                       ),
                       if (widget.organizationAccess.organizationId == null)
-                        _sampleLedgerCell(
-                            _cloudSaveState[protocol?.id] ??
-                                (protocol?.cloudLocation.isNotEmpty == true ||
-                                        _personalCloudProtocols
-                                            .any((p) => p.id == protocol?.id)
-                                    ? 'Google Drive ✓'
-                                    : 'На устройстве'),
+                        _sampleLedgerCell(_personalCloudStatus(protocol),
                             flex: 5),
                       _sampleLedgerCell(
                           attempt?.jobNumber ?? protocol?.jobNumber ?? '',
@@ -6005,57 +6076,69 @@ class _CompareScreenState extends State<CompareScreen> {
     setState(() => _productionDecisionBusy = true);
     try {
       if (personal) {
-        final local = CheckHistoryService.checks.value
-            .where((protocol) =>
-                protocol.id == entry.protocol!.id &&
-                protocol.ownerUserId == widget.historyOwnerId &&
-                protocol.organizationId.isEmpty)
-            .firstOrNull;
-        final original =
-            local == null || local.localSummary ? entry.protocol : local;
-        if (original == null ||
-            original.inspectionDecision != entry.protocol!.inspectionDecision) {
-          throw StateError('Решение изменилось. Выберите статус ещё раз.');
-        }
-        final at = DateTime.now();
-        final updated = CheckProtocol.fromJson({
-          ...original.toJson(),
-          'revision': original.revision + 1,
-          'inspectionDecision': approve ? 'approved' : 'blocked',
-          'inspectionDecisionNote': note.trim(),
-          'inspectionDecisionAt': at.toIso8601String(),
-        });
-        final settings = await StorageSettingsService.load(
-            scope: widget.storageSettingsScope);
-        if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
-          await PersonalProtocolCache.retain(updated);
-        }
-        final index =
-            settings.primaryLocation == AssetStorageLocation.googleDrive
-                ? PersonalProtocolCache.summary(updated, uploaded: false)
-                : updated;
-        if (local == null) {
-          await CheckHistoryService.saveLast(index, retainAll: true);
-        } else {
-          await CheckHistoryService.updateProtocol(index);
-        }
-        if (!mounted) return;
-        setState(() => _personalPendingProtocols = [
-              updated,
-              ..._personalPendingProtocols.where((p) => p.id != updated.id)
-            ]);
-        if (_currentProtocol?.id == updated.id) {
-          setState(() {
-            _currentProtocol = updated;
-            _inspectionDecision = updated.inspectionDecision!;
-            _inspectionDecisionNote = updated.inspectionDecisionNote ?? '';
-            _inspectionDecisionAt = at;
+        await _queueProtocolWrite(() async {
+          final local = CheckHistoryService.checks.value
+              .where((protocol) =>
+                  protocol.id == entry.protocol!.id &&
+                  protocol.ownerUserId == widget.historyOwnerId &&
+                  protocol.organizationId.isEmpty)
+              .firstOrNull;
+          final candidates = [
+            if (local != null) await PersonalProtocolCache.hydrate(local),
+            if (_currentProtocol?.id == entry.protocol!.id) _currentProtocol!,
+            ..._personalPendingProtocols
+                .where((p) => p.id == entry.protocol!.id),
+            ..._personalCloudProtocols.where((p) => p.id == entry.protocol!.id),
+            entry.protocol!,
+          ].where((p) => !p.localSummary).toList()
+            ..sort((a, b) => b.revision.compareTo(a.revision));
+          final original = candidates.firstOrNull;
+          if (original == null ||
+              original.inspectionDecision !=
+                  entry.protocol!.inspectionDecision) {
+            throw StateError('Решение изменилось. Выберите статус ещё раз.');
+          }
+          final at = DateTime.now();
+          var updated = CheckProtocol.fromJson({
+            ...original.toJson(),
+            'revision': original.revision + 1,
+            'inspectionDecision': approve ? 'approved' : 'blocked',
+            'inspectionDecisionNote': note.trim(),
+            'inspectionDecisionAt': at.toIso8601String(),
           });
-        }
-        _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
-            .catchError((Object _) {})
-            .then((_) => _syncProtocolToCloud(updated, null, null, null));
-        unawaited(_cloudProtocolSyncQueue);
+          final settings = await StorageSettingsService.load(
+              scope: widget.storageSettingsScope);
+          if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
+            updated = await PersonalProtocolCache.retain(updated,
+                metadataEdit: PersonalProtocolMetadataEdit.decision);
+          }
+          final index =
+              settings.primaryLocation == AssetStorageLocation.googleDrive
+                  ? PersonalProtocolCache.summary(updated, uploaded: false)
+                  : updated;
+          if (local == null) {
+            await CheckHistoryService.saveLast(index, retainAll: true);
+          } else {
+            await CheckHistoryService.updateProtocol(index);
+          }
+          if (!mounted) return;
+          setState(() => _personalPendingProtocols = [
+                updated,
+                ..._personalPendingProtocols.where((p) => p.id != updated.id)
+              ]);
+          if (_currentProtocol?.id == updated.id) {
+            setState(() {
+              _currentProtocol = updated;
+              _inspectionDecision = updated.inspectionDecision!;
+              _inspectionDecisionNote = updated.inspectionDecisionNote ?? '';
+              _inspectionDecisionAt = at;
+            });
+          }
+          _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
+              .catchError((Object _) {})
+              .then((_) => _syncProtocolToCloud(updated, null, null, null));
+          unawaited(_cloudProtocolSyncQueue);
+        });
       } else {
         await workflow!.decideInspection(
           attemptId: attempt!.attemptId,

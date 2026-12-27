@@ -32,6 +32,35 @@ class GoogleDriveProtocolCloudRepository
   String _payload(CheckProtocol p) =>
       jsonEncode(_ordered({...p.toJson(), 'archived': false}));
 
+  static const _aiFields = ['aiAnalysisPerformed', 'aiVerdict', 'aiReport'];
+  static const _decisionFields = ['inspectionDecision', 'inspectionDecisionNote', 'inspectionDecisionAt'];
+
+  bool _equal(Object? a, Object? b) =>
+      jsonEncode(_ordered(a)) == jsonEncode(_ordered(b));
+
+  // Three-way merge: a report (including its verdict) and a decision
+  // (including note and timestamp) are each indivisible.
+  CheckProtocol? _mergeMetadata(CheckProtocol? base, CheckProtocol left, CheckProtocol right) {
+    if (base == null) return null;
+    Map<String, dynamic> comparison(CheckProtocol p) => p.toJson()
+      ..removeWhere((k, _) => _aiFields.contains(k) || _decisionFields.contains(k) ||
+          k == 'revision' || k == 'archived');
+    if (!_equal(comparison(left), comparison(right)) ||
+        !_equal(comparison(base), comparison(left))) return null;
+    final result = left.toJson();
+    for (final fields in [_aiFields, _decisionFields]) {
+      Map<String, dynamic> group(CheckProtocol p) {
+        final data = p.toJson();
+        return {for (final k in fields) k: data[k]};
+      }
+      final a = group(left), b = group(right), original = group(base);
+      if (_equal(a, b) || _equal(b, original)) continue;
+      if (!_equal(a, original)) return null;
+      result.addAll(b);
+    }
+    return CheckProtocol.fromJson(result);
+  }
+
   final DriveArchiveStorage storage;
   String get _collection => _token('archive-rows-v2');
   String _rowId(String protocolId) => 'check-row-${_token(protocolId)}';
@@ -86,17 +115,22 @@ class GoogleDriveProtocolCloudRepository
         protocol.localSummary) {
       throw StateError('Можно сохранять только собственные личные проверки.');
     }
-    final previous = await _findRecord(protocol.id);
+    final history = <int, CheckProtocol>{};
+    final previous = await _findRecord(protocol.id, history: history);
     final current = previous == null
         ? null
         : CheckProtocol.fromJson(
             Map<String, dynamic>.from(previous['protocol'] as Map));
     if (current != null) {
-      if (protocol.revision < current.revision ||
-          (protocol.revision == current.revision &&
-              _payload(protocol) != _payload(current))) {
-        throw StateError(
-            'В облаке уже есть другая версия проверки. Обновите список перед изменением; локальная копия сохранена.');
+      if (protocol.revision < current.revision) {
+        throw StateError('В облаке уже есть более свежая версия проверки.');
+      }
+      if (protocol.revision == current.revision && _payload(protocol) != _payload(current)) {
+        final base = history[protocol.revision - 1] ??
+            await _legacyBase(protocol.id, protocol.revision - 1);
+        final merged = _mergeMetadata(base, current, protocol);
+        if (merged == null) throw StateError('Конфликт данных проверки ${protocol.id}, ревизия ${protocol.revision}.');
+        protocol = merged;
       }
     }
     final digest =
@@ -141,7 +175,7 @@ class GoogleDriveProtocolCloudRepository
               'Конфликт данных проверки ${protocol.id}, ревизия ${protocol.revision}.');
         }
       }
-      return;
+      if (_payload(current!) == _payload(protocol)) return;
     }
     protocol = CheckProtocol.fromJson({
       ...protocol.toJson(),
@@ -337,44 +371,62 @@ class GoogleDriveProtocolCloudRepository
   // Drive does not enforce uniqueness of appProperties. Resolve physical files
   // by protocol and revision before applying a limit or reading bundle assets.
   Future<Map<String, Map<String, dynamic>>> _currentRows(
-      {String? id, Map<String, int>? conflicts}) async {
-    final variants = <(String, int), Map<String, dynamic>>{};
+      {String? id, Map<String, int>? conflicts, Map<int, CheckProtocol>? history}) async {
+    final groups = <String, Map<int, List<Map<String, dynamic>>>>{};
     final latest = <String, Map<String, dynamic>>{};
     await for (final bytes in storage.archiveRows(_collection,
         recordId: id == null ? null : _rowId(id))) {
       final row = _decodeRow(bytes);
       final protocol = row['protocol'] as Map;
       final key = protocol['id'] as String;
-      if (id != null && id != key) {
-        throw const FormatException('Invalid protocol ID');
-      }
+      if (id != null && id != key) throw const FormatException('Invalid protocol ID');
       final revision = protocol['revision'] as int? ?? 1;
-      final previous = variants[(key, revision)];
-      if (previous != null) {
-        final a = Map.of(previous)..remove('savedAt');
-        final b = Map.of(row)..remove('savedAt');
-        if (jsonEncode(_ordered(a)) != jsonEncode(_ordered(b))) {
-          if (conflicts == null) {
-            throw StateError(
-                'Конфликт данных проверки $key, ревизия $revision.');
+      (groups.putIfAbsent(key, () => {}).putIfAbsent(revision, () => [])).add(row);
+    }
+    for (final entry in groups.entries) {
+      final revisions = entry.value.keys.toList()..sort();
+      CheckProtocol? previous;
+      for (final revision in revisions) {
+        final copies = entry.value[revision]!;
+        var row = copies.first;
+        var protocol = CheckProtocol.fromJson(row['protocol']);
+        for (final other in copies.skip(1)) {
+          final a = Map.of(row)..remove('savedAt')..remove('protocol');
+          final b = Map.of(other)..remove('savedAt')..remove('protocol');
+          if (_equal(a, b)) {
+            if (_equal(row['protocol'], other['protocol'])) continue;
+            final base = previous?.revision == revision - 1 ? previous :
+                await _legacyBase(entry.key, revision - 1);
+            final merged = _mergeMetadata(base, protocol, CheckProtocol.fromJson(other['protocol']));
+            if (merged != null) {
+              protocol = merged;
+              row = {...row, 'protocol': merged.toJson()};
+              continue;
+            }
           }
-          conflicts.update(key, (old) => old > revision ? old : revision,
-              ifAbsent: () => revision);
+          if (conflicts == null) throw StateError('Конфликт данных проверки ${entry.key}, ревизия $revision.');
+          conflicts[entry.key] = revision;
         }
-        continue;
-      }
-      variants[(key, revision)] = row;
-      final current = latest[key];
-      if (current == null ||
-          revision > (current['protocol']['revision'] as int? ?? 1)) {
-        latest[key] = row;
+        previous = protocol;
+        history?[revision] = protocol;
+        latest[entry.key] = row;
       }
     }
     return latest;
   }
 
-  Future<Map<String, dynamic>?> _findRecord(String id) async {
-    final current = (await _currentRows(id: id))[id];
+  Future<CheckProtocol?> _legacyBase(String id, int revision) async {
+    if (revision < 1) return null;
+    for (final row in await _loadLegacyIndex()) {
+      if (row['protocol']['id'] == id && (row['protocol']['revision'] ?? 1) == revision) {
+        return CheckProtocol.fromJson(row['protocol']);
+      }
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> _findRecord(String id, {Map<int, CheckProtocol>? history}) async {
+    final current = (await _currentRows(id: id, history: history))[id];
     if (current != null) return current;
     return (await _loadLegacyIndex())
         .where((r) => (r['protocol'] as Map?)?['id'] == id)
