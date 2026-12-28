@@ -108,8 +108,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _cameraScreenKey = GlobalKey<CameraCalibrationScreenState>();
   bool _history = true;
   bool _notify = true;
-  bool _barcodeEnabled = true;
-  bool _barcodeValueMatch = true;
   final String _cameraMode = 'Встроенная камера ноутбука';
   final String _captureResolution = '3840 x 2160';
   CalibrationPointSettings _calibrationSettings =
@@ -610,14 +608,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) setState(() => _cloudConnectionChecking = false);
     }
   }
-
-  final _barcodeRows = const [
-    _BarcodeRule('EAN-13', 80, 200, 'значение + масштаб'),
-    _BarcodeRule('EAN-8', 80, 200, 'значение + масштаб'),
-    _BarcodeRule('Code 128', 80, 200, 'геометрия + значение'),
-    _BarcodeRule('QR Code', 80, 400, 'наличие + читаемость'),
-    _BarcodeRule('DataMatrix', 80, 400, 'наличие + читаемость'),
-  ];
 
   @override
   Widget build(BuildContext context) {
@@ -5093,16 +5083,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _toggleRow(
           'Проверять штрихкоды',
           'поиск EAN, QR, DataMatrix, Code 128',
-          _barcodeEnabled,
-          (v) => setState(() => _barcodeEnabled = v),
+          _compareSettings.barcodeEnabled,
+          (v) => setState(() => _compareSettings =
+              _compareSettings.copyWith(barcodeEnabled: v)),
         ),
         _toggleRow(
           'Сверять значение кода',
           'ошибка, если код читается, но значение отличается от эталона',
-          _barcodeValueMatch,
-          (v) => setState(() => _barcodeValueMatch = v),
+          _compareSettings.barcodeValueMatch,
+          (v) => setState(() => _compareSettings =
+              _compareSettings.copyWith(barcodeValueMatch: v)),
         ),
-        _barcodeTable(),
       ]),
     );
   }
@@ -5458,20 +5449,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ]),
         ),
       ),
-    );
-  }
-
-  Widget _barcodeTable() {
-    return _table(
-      headers: const ['Формат', 'Мин.', 'Макс.', 'Проверка'],
-      rows: _barcodeRows
-          .map((r) => [
-                r.format,
-                '${r.minScale.round()}%',
-                '${r.maxScale.round()}%',
-                r.check,
-              ])
-          .toList(),
     );
   }
 
@@ -6141,12 +6118,4 @@ class _SettingsGroup {
   final String title;
   final List<int> sections;
   const _SettingsGroup(this.title, this.sections);
-}
-
-class _BarcodeRule {
-  final String format;
-  final double minScale;
-  final double maxScale;
-  final String check;
-  const _BarcodeRule(this.format, this.minScale, this.maxScale, this.check);
 }

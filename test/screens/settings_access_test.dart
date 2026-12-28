@@ -14,6 +14,62 @@ import 'package:photo_compare/services/compare_settings_service.dart';
 import 'package:photo_compare/services/calibration_settings_service.dart';
 
 void main() {
+  testWidgets('barcode settings persist both switches on reopening',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    Future<void> open() async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SettingsScreen(
+            initialSection: 9,
+            entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+            organizationAccess: OrganizationAccess.personal(),
+            accountProfileService: MockAccountProfileService(),
+            onAccessChanged: () async {},
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    List<bool> values() => tester
+        .widgetList<Switch>(find.byType(Switch))
+        .map((s) => s.value)
+        .toList();
+
+    Future<void> saveAndReopen() async {
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(find.text('Настройки сохранены'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      await open();
+    }
+
+    await open();
+    expect(values(), [true, true]);
+    expect(find.text('Мин.'), findsNothing);
+    expect(find.text('Макс.'), findsNothing);
+    await tester.tap(find.byType(Switch).at(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Switch).at(1));
+    await tester.pumpAndSettle();
+    await saveAndReopen();
+    expect(values(), [false, false]);
+    await tester.tap(find.byType(Switch).at(0));
+    await tester.pumpAndSettle();
+    await saveAndReopen();
+    expect(values(), [true, false]);
+    await CompareSettingsService.resetInspectionSettings();
+    await CompareSettingsService.resetColorSettings();
+    final loaded = await CompareSettingsService.load();
+    expect(loaded.barcodeEnabled, isTrue);
+    expect(loaded.barcodeValueMatch, isFalse);
+  });
+
   for (final allow in [false, true]) {
     testWidgets('cloud receiving email requires consent: $allow',
         (tester) async {

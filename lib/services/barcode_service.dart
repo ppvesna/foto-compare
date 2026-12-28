@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, defaultTargetPlatform, TargetPlatform;
+import '../features/protocols/domain/check_protocol.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -66,6 +68,84 @@ class BarcodeResult {
 }
 
 class BarcodeService {
+  // The existing ML Kit scanner is implemented only on Android and iOS.
+  static bool get isAvailable =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  static const notChecked = CheckProtocolStage(
+    name: 'Штрихкоды / QR',
+    status: 'Не проверено',
+    metric: 'нет данных',
+    comment: 'Проверка штрихкодов ещё не выполнена.',
+  );
+
+  static CheckProtocolStage _stage(
+          String status, String metric, String comment) =>
+      CheckProtocolStage(
+        name: notChecked.name,
+        status: status,
+        metric: metric,
+        comment: comment,
+      );
+
+  static Future<CheckProtocolStage> check(
+    Uint8List reference,
+    Uint8List sample, {
+    required bool enabled,
+    required bool allowed,
+    required bool compareValues,
+  }) async {
+    if (!enabled) {
+      return _stage('Отключено', 'не проверялись',
+          'Проверка штрихкодов отключена в настройках.');
+    }
+    if (!allowed) {
+      return _stage(
+          'Недоступно', 'не проверялись', 'Этап не входит в текущий план.');
+    }
+    if (!isAvailable) {
+      return _stage('Недоступно', 'не проверялись',
+          'Распознавание штрихкодов недоступно на этой платформе.');
+    }
+    try {
+      // Scan separately: scanImage uses a timestamp-based temporary filename.
+      final refCodes = await scanImage(reference);
+      final sampleCodes = await scanImage(sample);
+      return evaluate(refCodes, sampleCodes, compareValues: compareValues);
+    } catch (_) {
+      return _stage('Не проверено', 'ошибка распознавания',
+          'Не удалось выполнить распознавание штрихкодов.');
+    }
+  }
+
+  static CheckProtocolStage evaluate(
+    List<BarcodeResult> reference,
+    List<BarcodeResult> sample, {
+    required bool compareValues,
+  }) {
+    final refValues = reference.map((code) => code.value).toSet();
+    final sampleValues = sample.map((code) => code.value).toSet();
+    final counts = 'эталон ${reference.length}, образец ${sample.length}';
+    if (refValues.isEmpty || sampleValues.isEmpty) {
+      return _stage('Не распознано', counts,
+          'Не удалось распознать коды на одном или обоих изображениях.');
+    }
+    if (!compareValues) {
+      return _stage(
+          'Без сверки', counts, 'Коды распознаны, сверка значений отключена.');
+    }
+    final common = refValues.intersection(sampleValues).length;
+    final total = refValues.union(sampleValues).length;
+    final match = common == total;
+    return _stage(
+      match ? 'OK' : 'Внимание',
+      '${(common / total * 100).toStringAsFixed(1)}%',
+      match ? 'Значения кодов совпадают.' : 'Значения кодов различаются.',
+    );
+  }
+
   static String _formatName(Barcode b) {
     // Определяем формат по rawFormat
     switch (b.format) {
@@ -102,7 +182,7 @@ class BarcodeService {
 
   static Future<List<BarcodeResult>> scanImage(Uint8List bytes) async {
     // ML Kit — нативный плагин (Android/iOS), в браузере нет реализации
-    if (kIsWeb) return [];
+    if (!isAvailable) return [];
     File? tmp;
     BarcodeScanner? scanner;
     try {

@@ -143,8 +143,7 @@ class _CompareScreenState extends State<CompareScreen> {
   String _inspectionDecisionNote = '';
   DateTime? _inspectionDecisionAt;
   AiAnalysis? _aiResult;
-  List<BarcodeResult> _refBarcodes = [];
-  List<BarcodeResult> _cmpBarcodes = [];
+  CheckProtocolStage _barcodeStage = BarcodeService.notChecked;
   TextDiff? _textDiff;
   LabFingerprint? _refLabFingerprint;
   LabFingerprint? _cmpLabFingerprint;
@@ -1472,8 +1471,7 @@ class _CompareScreenState extends State<CompareScreen> {
     _inspectionDecision = 'pending';
     _inspectionDecisionNote = '';
     _inspectionDecisionAt = null;
-    _refBarcodes = [];
-    _cmpBarcodes = [];
+    _barcodeStage = BarcodeService.notChecked;
     _textDiff = null;
     _refLabFingerprint = null;
     _cmpLabFingerprint = null;
@@ -1811,8 +1809,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _inspectionDecision = 'pending';
       _inspectionDecisionNote = '';
       _inspectionDecisionAt = null;
-      _refBarcodes = [];
-      _cmpBarcodes = [];
+      _barcodeStage = BarcodeService.notChecked;
       _textDiff = null;
       _refLabFingerprint = null;
       _cmpLabFingerprint = null;
@@ -1878,28 +1875,27 @@ class _CompareScreenState extends State<CompareScreen> {
                   : 'ЧБ геометрия и цвет · полная проверка');
       _setCompareStatus(_geometryStatusLine(compareResult));
 
-      if (_allows(ProductCapability.barcode)) {
+      final barcodeAllowed = _allows(ProductCapability.barcode);
+      final scanBarcodes = comparisonSettings.barcodeEnabled &&
+          barcodeAllowed &&
+          BarcodeService.isAvailable;
+      if (scanBarcodes) {
         _startTimedStage('Этап 2/4: проверяю штрихкоды и QR...');
         await _yieldUi();
-        final barcodeResults = await Future.wait([
-          BarcodeService.scanImage(
-            ref,
-          ).catchError((Object _) => <BarcodeResult>[]),
-          BarcodeService.scanImage(
-            cmp,
-          ).catchError((Object _) => <BarcodeResult>[]),
-        ]);
-        if (!mounted) return;
-        setState(() {
-          _refBarcodes = barcodeResults[0];
-          _cmpBarcodes = barcodeResults[1];
-        });
-        _setCompareStatus(
-          'Штрихкоды проверены: эталон ${_refBarcodes.length}, образец ${_cmpBarcodes.length}.',
-        );
+      }
+      final barcodeStage = await BarcodeService.check(
+        ref,
+        cmp,
+        enabled: comparisonSettings.barcodeEnabled,
+        allowed: barcodeAllowed,
+        compareValues: comparisonSettings.barcodeValueMatch,
+      );
+      if (!mounted) return;
+      setState(() => _barcodeStage = barcodeStage);
+      _setCompareStatus(
+          'Штрихкоды: ${barcodeStage.status} · ${barcodeStage.metric}.');
+      if (scanBarcodes) {
         _finishTimedStage(label: 'Штрихкоды и QR');
-      } else {
-        _setCompareStatus('Штрихкоды: этап не входит в текущий план.');
       }
 
       if (_allows(ProductCapability.ocr)) {
@@ -2137,7 +2133,6 @@ class _CompareScreenState extends State<CompareScreen> {
     final colorOk = (r.maxDeltaE ?? 0) < 6 && (r.meanDeltaE ?? 0) < 3;
     final geometryOk =
         (r.geometryScore ?? 0) >= 96 && (r.geometryShiftPx ?? 0) <= 1.2;
-    final barcodePct = _barcodeMatchPct();
     final textOk = _textDiff == null || _textDiff!.allOk;
     final labOk = (_labFingerprintMatch ?? 100) >= 92;
 
@@ -2188,14 +2183,7 @@ class _CompareScreenState extends State<CompareScreen> {
             '${_fmt(r.geometryScore)}% · сдвиг ${_fmt(r.geometryShiftPx)} px',
         comment: _geometryStatusLine(r),
       ),
-      CheckProtocolStage(
-        name: 'Штрихкоды / QR',
-        status: barcodePct == null || barcodePct >= 99 ? 'OK' : 'Внимание',
-        metric: barcodePct == null ? 'не обнаружены' : '${_fmt(barcodePct)}%',
-        comment: barcodePct == null
-            ? 'Коды не найдены на изображениях.'
-            : 'Совпадение найденных кодов.',
-      ),
+      _barcodeStage,
       CheckProtocolStage(
         name: 'Текст / OCR',
         status: textOk ? 'OK' : 'Внимание',
@@ -2256,15 +2244,6 @@ class _CompareScreenState extends State<CompareScreen> {
 
   int _loupeMagnificationPercent() =>
       (_resultCmpCtrl.value.getMaxScaleOnAxis() * 100).round();
-
-  // ── % совпадения штрихкодов эталон/образец ───────
-  double? _barcodeMatchPct() {
-    if (_refBarcodes.isEmpty && _cmpBarcodes.isEmpty) return null;
-    if (_refBarcodes.isEmpty || _cmpBarcodes.isEmpty) return 0.0;
-    final refVals = _refBarcodes.map((b) => b.value).toSet();
-    final cmpVals = _cmpBarcodes.map((b) => b.value).toSet();
-    return refVals.intersection(cmpVals).length / refVals.length * 100;
-  }
 
   // ── Сохранить локальный протокол последней проверки ──
   Future<void> _queueProtocolWrite(Future<void> Function() write) {
@@ -7305,10 +7284,10 @@ class _CompareScreenState extends State<CompareScreen> {
               ),
               _checkRow(
                 'Штрихкоды',
-                _barcodeMatchPct() == null
-                    ? 'не обнаружены'
-                    : '${_barcodeMatchPct()!.toStringAsFixed(0)}%',
-                _barcodeMatchPct() != null,
+                _barcodeStage.status == 'OK'
+                    ? _barcodeStage.metric
+                    : _barcodeStage.status,
+                _barcodeStage.status == 'OK',
               ),
             ]),
             const SizedBox(height: 8),

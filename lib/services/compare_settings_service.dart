@@ -5,11 +5,15 @@ class CompareSettings {
   final int deltaEdgeTolerancePx;
   final bool fastComparisonEnabled;
   final bool trimatrixEnabled;
+  final bool barcodeEnabled;
+  final bool barcodeValueMatch;
 
   const CompareSettings({
     required this.deltaEdgeTolerancePx,
     this.fastComparisonEnabled = false,
     this.trimatrixEnabled = false,
+    this.barcodeEnabled = true,
+    this.barcodeValueMatch = true,
   });
 
   static const defaults = CompareSettings(deltaEdgeTolerancePx: 4);
@@ -21,9 +25,13 @@ class CompareSettings {
     int? deltaEdgeTolerancePx,
     bool? fastComparisonEnabled,
     bool? trimatrixEnabled,
+    bool? barcodeEnabled,
+    bool? barcodeValueMatch,
   }) {
     return CompareSettings(
       trimatrixEnabled: trimatrixEnabled ?? this.trimatrixEnabled,
+      barcodeEnabled: barcodeEnabled ?? this.barcodeEnabled,
+      barcodeValueMatch: barcodeValueMatch ?? this.barcodeValueMatch,
       deltaEdgeTolerancePx: deltaEdgeTolerancePx ?? this.deltaEdgeTolerancePx,
       fastComparisonEnabled:
           fastComparisonEnabled ?? this.fastComparisonEnabled,
@@ -32,6 +40,8 @@ class CompareSettings {
 }
 
 class CompareSettingsService {
+  static const _barcodeEnabledKey = 'compare.barcodeEnabled';
+  static const _barcodeValueMatchKey = 'compare.barcodeValueMatch';
   static const _trimatrixKey = 'compare.trimatrixEnabled';
   static const _fastComparisonKey = 'compare.fastComparisonEnabled';
   static const _deltaEdgeToleranceKey = 'compare.deltaEdgeTolerancePx';
@@ -43,6 +53,10 @@ class CompareSettingsService {
     final prefs = await SharedPreferences.getInstance();
     final settings = CompareSettings(
       trimatrixEnabled: prefs.getBool(_trimatrixKey) ?? false,
+      barcodeEnabled: prefs.getBool(_barcodeEnabledKey) ??
+          CompareSettings.defaults.barcodeEnabled,
+      barcodeValueMatch: prefs.getBool(_barcodeValueMatchKey) ??
+          CompareSettings.defaults.barcodeValueMatch,
       fastComparisonEnabled: prefs.getBool(_fastComparisonKey) ??
           CompareSettings.defaults.fastComparisonEnabled,
       deltaEdgeTolerancePx: (prefs.getInt(_deltaEdgeToleranceKey) ??
@@ -56,6 +70,8 @@ class CompareSettingsService {
   static Future<void> save(CompareSettings settings) async {
     final normalized = CompareSettings(
       trimatrixEnabled: settings.trimatrixEnabled,
+      barcodeEnabled: settings.barcodeEnabled,
+      barcodeValueMatch: settings.barcodeValueMatch,
       fastComparisonEnabled: settings.fastComparisonEnabled,
       deltaEdgeTolerancePx: settings.deltaEdgeTolerancePx.clamp(0, 6),
     );
@@ -66,6 +82,8 @@ class CompareSettingsService {
     );
     await prefs.setBool(_fastComparisonKey, normalized.fastComparisonEnabled);
     await prefs.setBool(_trimatrixKey, normalized.trimatrixEnabled);
+    await prefs.setBool(_barcodeEnabledKey, normalized.barcodeEnabled);
+    await prefs.setBool(_barcodeValueMatchKey, normalized.barcodeValueMatch);
     notifier.value = normalized;
   }
 
