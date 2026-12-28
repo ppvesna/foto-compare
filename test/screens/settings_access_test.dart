@@ -83,6 +83,91 @@ void main() {
     expect(find.text('Облако доступно'), findsOneWidget);
   });
 
+  for (final size in [const Size(1440, 1000), const Size(390, 844)]) {
+    testWidgets('five settings groups and internal sections at $size',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      Future<void> open(int section) async {
+        await tester.pumpWidget(MaterialApp(
+            home: Scaffold(
+                body: SettingsScreen(
+          key: ValueKey('initial-$section'),
+          initialSection: section,
+          entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+          organizationAccess: OrganizationAccess.personal(),
+          accountProfileService: MockAccountProfileService(),
+          onAccessChanged: () async {},
+        ))));
+        await tester.pumpAndSettle();
+      }
+
+      Finder group(int i) => find.byKey(ValueKey('settings-group-$i'));
+      Finder tab(int i) => find.byKey(ValueKey('settings-tab-$i'));
+      void expectSelected(int groupIndex, int? section) {
+        for (var i = 0; i < 5; i++) {
+          expect(tester.widget<Semantics>(group(i)).properties.selected,
+              i == groupIndex);
+        }
+        if (section != null) {
+          expect(tester.widget<ChoiceChip>(tab(section)).selected, isTrue);
+        }
+      }
+
+      Future<void> tap(Finder finder) async {
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+
+      await open(
+          10); // Preserve the old initialSection for comparison settings.
+      expect(
+          find.byKey(ValueKey(size.width < 900
+              ? 'settings-groups-mobile'
+              : 'settings-groups-desktop')),
+          findsOneWidget);
+      for (var i = 0; i < 5; i++) {
+        expect(group(i), findsOneWidget);
+      }
+      expect(group(5), findsNothing);
+      expectSelected(3, 10);
+      for (var i = 6; i <= 10; i++) {
+        expect(tab(i), findsOneWidget);
+      }
+      expect(find.text('Быстрая проверка'), findsOneWidget);
+      await tap(tab(6));
+      expectSelected(3, 6);
+      expect(find.text('Формула Delta E'), findsOneWidget);
+      expect(find.text('Сбросить'), findsOneWidget);
+      await tap(tab(8));
+      expectSelected(3, 8);
+      expect(find.text('Сбросить'), findsNothing);
+      await tap(group(0));
+      expectSelected(0, 0);
+      for (var i = 0; i < 3; i++) {
+        expect(tab(i), findsOneWidget);
+      }
+      await tap(tab(1));
+      expectSelected(0, 1);
+      await tap(group(1));
+      expectSelected(1, null);
+      expect(
+          find.byKey(const ValueKey('settings-internal-tabs')), findsNothing);
+      await open(4); // Preserve camera deep link and calibration tab.
+      expectSelected(2, 4);
+      expect(find.text('Профили камер'), findsOneWidget);
+      await tap(tab(5));
+      expectSelected(2, 5);
+      expect(find.text('Калибровочные точки и лупа'), findsOneWidget);
+      await open(11); // Existing storage deep link must not become group index.
+      expectSelected(4, null);
+      expect(find.text('Место хранения изображений'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('reset is scoped to the active settings section', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.binding.setSurfaceSize(const Size(1440, 1000));
@@ -264,7 +349,7 @@ void main() {
     expect(find.text('Название профиля'), findsOneWidget);
     await tester.enterText(
         find.widgetWithText(TextField, 'Название профиля'), 'Стенд');
-    await tester.tap(find.text('Цвет'));
+    await tester.tap(find.byKey(const ValueKey('settings-group-3')));
     await tester.pumpAndSettle();
     expect(find.text('Изменения не сохранены'), findsOneWidget);
     await tester.tap(find.text('Продолжить заполнение'));

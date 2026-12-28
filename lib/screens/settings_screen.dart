@@ -210,6 +210,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _SettingsSection('Хранение', 'история и облако'),
   ];
 
+  // Keep the original section indices stable for callers and for save/reset.
+  static const _groups = [
+    _SettingsGroup('Аккаунт и доступ', [0, 1, 2]),
+    _SettingsGroup('Организация', [3]),
+    _SettingsGroup('Камера и калибровка', [4, 5]),
+    _SettingsGroup('Контроль печати', [6, 7, 8, 9, 10]),
+    _SettingsGroup('Хранение', [11]),
+  ];
+
+  int get _activeGroup =>
+      _groups.indexWhere((group) => group.sections.contains(_section));
+
   @override
   void initState() {
     super.initState();
@@ -610,19 +622,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final compact = constraints.maxWidth < 900;
       if (compact) {
         return Column(children: [
-          SizedBox(height: 112, child: _sectionStrip()),
-          Expanded(child: _sectionBody()),
+          _groupStrip(),
+          Expanded(child: _groupBody()),
         ]);
       }
       return Row(children: [
-        SizedBox(width: 252, child: _sectionSidebar()),
-        Expanded(child: _sectionBody()),
+        SizedBox(width: 252, child: _groupSidebar()),
+        Expanded(child: _groupBody()),
       ]);
     });
   }
 
-  Widget _sectionSidebar() {
+  Widget _groupSidebar() {
     return Container(
+      key: const ValueKey('settings-groups-desktop'),
       decoration: const BoxDecoration(
         color: AppTheme.surfaceMuted,
         border: Border(right: BorderSide(color: AppTheme.line)),
@@ -630,85 +643,138 @@ class _SettingsScreenState extends State<SettingsScreen> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         const Padding(
           padding: EdgeInsets.fromLTRB(14, 14, 14, 8),
-          child: Text(
-            'Разделы',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900),
-          ),
+          child: Text('Разделы',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900)),
         ),
         Expanded(
-          child: ListView.builder(
+          child: ListView.separated(
             padding: const EdgeInsets.all(8),
-            itemCount: _sections.length,
-            itemBuilder: (_, i) => _sectionTile(i),
+            itemCount: _groups.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 7),
+            itemBuilder: (_, i) => _groupTile(i),
           ),
         ),
       ]),
     );
   }
 
-  Widget _sectionStrip() {
+  Widget _groupStrip() {
     return Container(
+      key: const ValueKey('settings-groups-mobile'),
       color: AppTheme.surfaceMuted,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.all(8),
-        itemCount: _sections.length,
-        itemBuilder: (_, i) => SizedBox(width: 200, child: _sectionTile(i)),
+      padding: const EdgeInsets.all(8),
+      child: LayoutBuilder(builder: (_, constraints) {
+        final columns = constraints.maxWidth >= 600
+            ? 5
+            : constraints.maxWidth >= 460
+                ? 3
+                : 2;
+        const gap = 6.0;
+        final width = (constraints.maxWidth - gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (var i = 0; i < _groups.length; i++)
+              SizedBox(width: width, child: _groupTile(i, compact: true)),
+          ],
+        );
+      }),
+    );
+  }
+
+  Widget _groupTile(int index, {bool compact = false}) {
+    final group = _groups[index];
+    final selected = _activeGroup == index;
+    return Semantics(
+      key: ValueKey('settings-group-$index'),
+      selected: selected,
+      button: true,
+      child: InkWell(
+        onTap: () => _selectSection(selected ? _section : group.sections.first),
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          constraints: BoxConstraints(minHeight: compact ? 46 : 52),
+          alignment: compact ? Alignment.center : Alignment.centerLeft,
+          padding:
+              EdgeInsets.symmetric(horizontal: compact ? 8 : 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: selected ? AppTheme.surface : const Color(0xFFE8EDEF),
+            border: Border.all(color: selected ? AppTheme.blue : AppTheme.line),
+            borderRadius: BorderRadius.circular(14),
+            boxShadow: selected ? AppTheme.shadowSubtle : null,
+          ),
+          child: Text(group.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: compact ? TextAlign.center : TextAlign.start,
+              style:
+                  const TextStyle(fontSize: 12, fontWeight: FontWeight.w900)),
+        ),
       ),
     );
   }
 
-  Widget _sectionTile(int index) {
-    final item = _sections[index];
-    final selected = _section == index;
-    return InkWell(
-      onTap: () async {
-        if (_section == 4 && index != 4) {
-          final canLeave =
-              await _cameraScreenKey.currentState?.confirmLeave() ?? true;
-          if (!canLeave || !mounted) return;
-        }
-        setState(() => _section = index);
-        if (index == 0) {
-          _loadAccountProfile();
-        } else if (index == 1) {
-          _loadCheckUsage();
-        } else if (index == 2) {
-          _loadBillingData();
-        } else if (index == 3) {
-          _loadOrganizationMembers();
-          _loadCustomerDirectory();
-          _loadOrganizationChatTeams();
-        } else if (index == 7) {
-          _loadPrintConditions();
-        }
-      },
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 7),
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: selected ? AppTheme.surface : const Color(0xFFE8EDEF),
-          border: Border.all(
-            color: selected ? AppTheme.blue : AppTheme.line,
+  Future<void> _selectSection(int index) async {
+    if (_section == 4 && index != 4) {
+      final canLeave =
+          await _cameraScreenKey.currentState?.confirmLeave() ?? true;
+      if (!canLeave || !mounted) return;
+    }
+    setState(() => _section = index);
+    if (index == 0) {
+      _loadAccountProfile();
+    } else if (index == 1) {
+      _loadCheckUsage();
+    } else if (index == 2) {
+      _loadBillingData();
+    } else if (index == 3) {
+      _loadOrganizationMembers();
+      _loadCustomerDirectory();
+      _loadOrganizationChatTeams();
+    } else if (index == 7) {
+      _loadPrintConditions();
+    }
+  }
+
+  Widget _groupBody() {
+    final group = _groups[_activeGroup];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (group.sections.length > 1)
+          Container(
+            decoration: const BoxDecoration(
+              color: AppTheme.surface,
+              border: Border(bottom: BorderSide(color: AppTheme.line)),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: Wrap(
+              key: const ValueKey('settings-internal-tabs'),
+              spacing: 6,
+              runSpacing: 0,
+              children: [
+                for (final index in group.sections)
+                  Tooltip(
+                    message: _sections[index].subtitle,
+                    child: ChoiceChip(
+                      key: ValueKey('settings-tab-$index'),
+                      label: Text(_sections[index].title),
+                      selected: _section == index,
+                      showCheckmark: false,
+                      selectedColor: AppTheme.surfaceMuted,
+                      side: BorderSide(
+                          color: _section == index
+                              ? AppTheme.blue
+                              : AppTheme.line),
+                      onSelected: (_) => _selectSection(index),
+                    ),
+                  ),
+              ],
+            ),
           ),
-          borderRadius: BorderRadius.circular(14),
-          boxShadow: selected ? AppTheme.shadowSubtle : null,
-        ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(
-            item.title,
-            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            item.subtitle,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 10, color: Colors.black54),
-          ),
-        ]),
-      ),
+        Expanded(child: _sectionBody()),
+      ],
     );
   }
 
@@ -6102,6 +6168,12 @@ class _SettingsSection {
   final String title;
   final String subtitle;
   const _SettingsSection(this.title, this.subtitle);
+}
+
+class _SettingsGroup {
+  final String title;
+  final List<int> sections;
+  const _SettingsGroup(this.title, this.sections);
 }
 
 class _DotGainRow {
