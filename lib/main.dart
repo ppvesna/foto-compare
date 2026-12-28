@@ -1287,6 +1287,12 @@ class _MainShellState extends State<MainShell> {
         printConditionService: SupabasePrintConditionService(
           Supabase.instance.client,
         ),
+        personalPrintConditionService: organizationId == null &&
+                user != null &&
+                _entitlements.plan == PlanTier.pro
+            ? PersonalPrintConditionService(Supabase.instance.client,
+                ownerUserId: user.id)
+            : null,
         chatRepository: _chatRepository,
         checkUsageService: _checkUsageService,
         checkUsageRevision: _checkUsageRevision,

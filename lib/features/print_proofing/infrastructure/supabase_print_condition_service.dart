@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
 
 import '../domain/icc_profile_inspector.dart';
 import '../domain/print_condition.dart';
@@ -36,6 +38,20 @@ class SupabasePrintConditionService implements PrintConditionService {
     String organizationId, {
     bool includeArchived = false,
   }) async {
+    final conditions =
+        await _listRows(organizationId, includeArchived: includeArchived);
+    // The existing private print-profile bucket permits the same specialists
+    // to read/write extended draft parameters as to upload ICC files.
+    if (conditions.isEmpty || !await canManageConditions(organizationId)) {
+      return conditions;
+    }
+    return Future.wait(conditions.map(_readDetails));
+  }
+
+  Future<List<PrintCondition>> _listRows(
+    String organizationId, {
+    required bool includeArchived,
+  }) async {
     final response = await client.rpc(
       'list_print_conditions_v1',
       params: {
@@ -50,27 +66,113 @@ class SupabasePrintConditionService implements PrintConditionService {
         .toList(growable: false);
   }
 
+  String _detailsPath(String organizationId, String id) =>
+      'organizations/$organizationId/print-profiles/$id/parameters-v1.json';
+
+  Future<PrintCondition> _readDetails(PrintCondition condition) async {
+    try {
+      final bytes = await client.storage.from(_bucket).download(
+        _detailsPath(condition.organizationId!, condition.id),
+        queryParams: {'revision': const Uuid().v4()},
+      );
+      final data = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      if (data['id'] != condition.id ||
+          data['organizationId'] != condition.organizationId) {
+        throw const FormatException(
+            'Print profile parameters belong to another profile');
+      }
+      // Old sidecars may contain a different identity. Only the server row
+      // defines common fields, regardless of the reader's organization role.
+      final parameters = PrintConditionParameters.fromJson(
+          Map<String, dynamic>.from(data['parameters'] as Map? ?? {}));
+      if (!parameters.isValid) {
+        throw const FormatException('Invalid print profile parameters');
+      }
+      return _withParameters(condition, parameters);
+    } on StorageException catch (error) {
+      if (error.statusCode == '404' ||
+          error.error == 'not_found' ||
+          error.message.toLowerCase().contains('object not found')) {
+        return condition;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _writeDetails(
+      String organizationId, String id, PrintConditionDraft draft) async {
+    if (!draft.isValid) throw const FormatException('Invalid print condition');
+    final data = {
+      'id': id,
+      'organizationId': organizationId,
+      'parameters': draft.parameters.toJson(),
+    };
+    await client.storage.from(_bucket).uploadBinary(
+        _detailsPath(organizationId, id),
+        Uint8List.fromList(utf8.encode(jsonEncode(data))),
+        fileOptions: const FileOptions(
+            contentType: 'application/json', cacheControl: '0', upsert: true));
+  }
+
+  PrintCondition _withParameters(
+          PrintCondition condition, PrintConditionParameters parameters) =>
+      PrintConditionDraft(
+        displayName: condition.displayName,
+        machineName: condition.machineName,
+        materialName: condition.materialName,
+        inkSet: condition.inkSet,
+        measurementCondition: condition.measurementCondition,
+        parameters: parameters,
+      ).applyTo(condition);
+
+  @override
+  Future<PrintCondition> updateDraft(
+      {required String workspaceId,
+      required String conditionId,
+      required PrintConditionDraft draft}) async {
+    if (!await canManageConditions(workspaceId)) {
+      throw StateError('Print condition specialist access required');
+    }
+    final conditions = await _listRows(workspaceId, includeArchived: false);
+    final condition = conditions.firstWhere((p) => p.id == conditionId);
+    if (condition.status != PrintConditionStatus.draft ||
+        condition.usedInJobs) {
+      throw StateError('Only unused drafts can be edited');
+    }
+    if (draft.displayName.trim() != condition.displayName.trim() ||
+        draft.machineName.trim() != condition.machineName.trim() ||
+        draft.materialName.trim() != condition.materialName.trim() ||
+        draft.inkSet.trim() != condition.inkSet.trim()) {
+      throw StateError('Organization profile identity is read-only');
+    }
+    await _writeDetails(workspaceId, conditionId, draft);
+    return _withParameters(condition, draft.parameters);
+  }
+
   @override
   Future<PrintCondition> createQuickDraft({
-    required String organizationId,
+    required String workspaceId,
     required PrintConditionDraft draft,
   }) async {
+    final organizationId = workspaceId;
     final id = await _createDraft(
       organizationId: organizationId,
       draft: draft,
       source: PrintConditionSource.quickCamera,
     );
+    await _writeDetails(organizationId, id, draft);
     return _findCreated(organizationId, id);
   }
 
   @override
   Future<PrintCondition> createIccDraft({
-    required String organizationId,
+    required String workspaceId,
     required PrintConditionDraft draft,
     required String fileName,
     required Uint8List bytes,
     required IccProfileInspection inspection,
   }) async {
+    final organizationId = workspaceId;
     if (!inspection.accepted) {
       throw const FormatException('unsupported_print_icc');
     }
@@ -79,6 +181,7 @@ class SupabasePrintConditionService implements PrintConditionService {
       draft: draft,
       source: PrintConditionSource.iccImport,
     );
+    await _writeDetails(organizationId, id, draft);
     final storagePath =
         'organizations/$organizationId/print-profiles/$id/profile.icc';
     try {
@@ -137,14 +240,23 @@ class SupabasePrintConditionService implements PrintConditionService {
   }
 
   @override
-  Future<void> deleteConditionPermanently(String conditionId) async {
+  Future<void> deleteConditionPermanently(String conditionId,
+      {String? workspaceId}) async {
+    if (workspaceId != null) {
+      final conditions = await _listRows(workspaceId, includeArchived: true);
+      if (!conditions.any((p) => p.id == conditionId)) {
+        throw StateError('Unknown print condition');
+      }
+    }
     final storagePath = await client.rpc(
       'prepare_print_condition_permanent_delete_v1',
       params: {'target_condition': conditionId},
     );
-    if (storagePath is String && storagePath.isNotEmpty) {
-      await client.storage.from(_bucket).remove([storagePath]);
-    }
+    final paths = [
+      if (storagePath is String && storagePath.isNotEmpty) storagePath,
+      if (workspaceId != null) _detailsPath(workspaceId, conditionId),
+    ];
+    if (paths.isNotEmpty) await client.storage.from(_bucket).remove(paths);
     await client.rpc(
       'delete_print_condition_permanently_v1',
       params: {'target_condition': conditionId},
@@ -156,6 +268,7 @@ class SupabasePrintConditionService implements PrintConditionService {
     required PrintConditionDraft draft,
     required PrintConditionSource source,
   }) async {
+    if (!draft.isValid) throw const FormatException('Invalid print condition');
     final response = await client.rpc(
       'create_print_condition_draft_v1',
       params: {

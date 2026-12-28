@@ -168,6 +168,60 @@ void main() {
     });
   }
 
+  testWidgets('color settings show only functional controls and save them',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await CompareSettingsService.save(const CompareSettings(
+      deltaEdgeTolerancePx: 4,
+      fastComparisonEnabled: true,
+      trimatrixEnabled: true,
+    ));
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsScreen(
+      initialSection: 6,
+      entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+      organizationAccess: OrganizationAccess.personal(),
+      accountProfileService: MockAccountProfileService(),
+      onAccessChanged: () async {},
+    ))));
+    await tester.pumpAndSettle();
+    for (final placeholder in [
+      'Цветовой профиль пользователя',
+      'ISO Coated v2 / FOGRA39',
+      'PSO Coated v3 / FOGRA51',
+      'Packaging board custom',
+      'Film label custom',
+      'Delta E норма',
+      'Delta E внимание',
+      'Серый баланс',
+      'Порог пятен px',
+      'Контроль точек CMYK',
+    ]) {
+      expect(find.text(placeholder), findsNothing);
+    }
+    expect(find.text('Формула Delta E'), findsOneWidget);
+    expect(find.text('Апертура точки'), findsOneWidget);
+    expect(find.text('Допуск контура Delta E'), findsOneWidget);
+    await tester.tap(find.text(DeltaEFormula.ciede2000.label));
+    await tester.tap(find.text(MeasurementAperture.mm5.label));
+    tester.widget<Slider>(find.byType(Slider)).onChanged!(2);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Настройки сохранены'), findsOneWidget);
+    final color = await ColorMeasurementSettingsService.load();
+    expect(color.deltaEFormula, DeltaEFormula.ciede2000);
+    expect(color.aperture, MeasurementAperture.mm5);
+    final compare = await CompareSettingsService.load();
+    expect(compare.deltaEdgeTolerancePx, 2);
+    expect(compare.fastComparisonEnabled, isTrue);
+    expect(compare.trimatrixEnabled, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('reset is scoped to the active settings section', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.binding.setSurfaceSize(const Size(1440, 1000));
@@ -288,11 +342,17 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await tester.binding.setSurfaceSize(const Size(1440, 1000));
     addTearDown(() => tester.binding.setSurfaceSize(null));
+    final usage = MockCheckUsageService(CheckUsageSnapshot(
+        usageDateUtc: DateTime.utc(2026, 12, 28),
+        used: 3,
+        limit: 500,
+        scope: 'personal'));
     Widget screen() => MaterialApp(
             home: Scaffold(
                 body: SettingsScreen(
           initialSection: 10,
           organizationAccess: OrganizationAccess.personal(),
+          checkUsageService: usage,
           onAccessChanged: () async {},
           entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
         )));
@@ -305,6 +365,17 @@ void main() {
     expect(find.text('Качество JPEG'), findsNothing);
     expect(find.text('AI заключение'), findsNothing);
     expect(find.text('Триматрикс'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('pdf-color-proof-placeholder')));
+    await tester.pumpAndSettle();
+    expect(find.text('Цветопроба PDF — в разработке'), findsOneWidget);
+    expect(usage.snapshot.used, 3);
+    await tester.tap(find.text('ОК'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
+    expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
+    final beforeSave = await CompareSettingsService.load();
+    expect(beforeSave.fastComparisonEnabled, isFalse);
+    expect(beforeSave.trimatrixEnabled, isFalse);
     await tester.tap(find.byType(Switch).last);
     await tester.pumpAndSettle();
     expect(

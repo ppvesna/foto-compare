@@ -15,6 +15,7 @@ import '../features/organization/domain/enterprise_connection.dart';
 import '../features/organization/presentation/enterprise_connections_panel.dart';
 import '../features/production/production.dart';
 import '../features/print_proofing/print_proofing.dart';
+import '../features/print_proofing/presentation/print_condition_draft_dialog.dart';
 import '../services/calibration_settings_service.dart';
 import '../features/protocols/protocols.dart';
 import '../services/compare_settings_service.dart';
@@ -64,6 +65,7 @@ class SettingsScreen extends StatefulWidget {
   final PaymentService? paymentService;
   final CheckUsageService? checkUsageService;
   final PrintConditionService? printConditionService;
+  final PrintConditionService? personalPrintConditionService;
   final ChatRepository? chatRepository;
   final int checkUsageRevision;
   final String historyOwnerId;
@@ -87,6 +89,7 @@ class SettingsScreen extends StatefulWidget {
     this.paymentService,
     this.checkUsageService,
     this.printConditionService,
+    this.personalPrintConditionService,
     this.chatRepository,
     this.checkUsageRevision = 0,
     this.historyOwnerId = 'guest',
@@ -109,7 +112,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _barcodeValueMatch = true;
   final String _cameraMode = 'Встроенная камера ноутбука';
   final String _captureResolution = '3840 x 2160';
-  String _colorProfile = 'ISO Coated v2 / FOGRA39';
   CalibrationPointSettings _calibrationSettings =
       CalibrationPointSettings.defaults;
   CompareSettings _compareSettings = CompareSettings.defaults;
@@ -176,6 +178,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _checkUsageError;
   List<PrintCondition> _printConditions = const [];
   bool _printConditionsLoading = false;
+  int _printConditionsRequest = 0;
   bool _canManagePrintConditions = false;
   bool _canAdministerPrintConditions = false;
   bool _showArchivedPrintConditions = false;
@@ -265,6 +268,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.historyOwnerId != widget.historyOwnerId ||
+        oldWidget.entitlements.plan != widget.entitlements.plan ||
+        oldWidget.organizationAccess.organizationId !=
+            widget.organizationAccess.organizationId ||
+        oldWidget.organizationAccess.role != widget.organizationAccess.role) {
+      _printConditionsRequest++;
+      _printConditions = const [];
+      _canManagePrintConditions = false;
+      _canAdministerPrintConditions = false;
+      _printConditionsLoading = false;
+      _printConditionsError = null;
+      _showArchivedPrintConditions = false;
+      if (_section == 7) _loadPrintConditions();
+    }
     if (oldWidget.organizationAccess.role != widget.organizationAccess.role) {
       final assignable = OrganizationAdministrationPolicy.assignableRoles(
         widget.organizationAccess.role,
@@ -594,20 +611,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  final _dotRows = const [
-    _DotGainRow('Cyan', 'C', 25, 1.5, 3.0, 4.5, 5.5),
-    _DotGainRow('Magenta', 'M', 25, 1.8, 3.2, 4.8, 5.8),
-    _DotGainRow('Yellow', 'Y', 25, 1.2, 2.8, 4.2, 5.0),
-    _DotGainRow('Black', 'K', 25, 2.0, 3.8, 5.6, 6.5),
-  ];
-
-  final _densityRows = const [
-    _DensityRow('C', 1.35, 1.25, 1.45, 'Плашка cyan'),
-    _DensityRow('M', 1.40, 1.30, 1.50, 'Плашка magenta'),
-    _DensityRow('Y', 0.95, 0.85, 1.05, 'Плашка yellow'),
-    _DensityRow('K', 1.70, 1.55, 1.85, 'Плашка black'),
-  ];
-
   final _barcodeRows = const [
     _BarcodeRule('EAN-13', 80, 200, 'значение + масштаб'),
     _BarcodeRule('EAN-8', 80, 200, 'значение + масштаб'),
@@ -811,7 +814,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
-        if (_section > 3 && _section != 7)
+        if (_section > 3 && _section != 7 && _section != 8)
           Container(
             width: double.infinity,
             padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
@@ -4395,26 +4398,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       const SizedBox(height: 10),
       _settingsPanel(
-        title: 'Цветовой профиль пользователя',
+        title: 'Цветовая карта',
         child: Column(children: [
-          _optionChips(
-            label: 'Профиль',
-            value: _colorProfile,
-            values: const [
-              'ISO Coated v2 / FOGRA39',
-              'PSO Coated v3 / FOGRA51',
-              'Packaging board custom',
-              'Film label custom',
-            ],
-            onSelect: (v) => setState(() => _colorProfile = v),
-          ),
-          _numberGrid(const [
-            _NumberSpec('Delta E норма', '3.0'),
-            _NumberSpec('Delta E внимание', '6.0'),
-            _NumberSpec('Серый баланс', '2.5'),
-            _NumberSpec('Порог пятен px', '12'),
-          ]),
-          const SizedBox(height: 8),
           _sliderRow(
             title: 'Допуск контура Delta E',
             subtitle:
@@ -4438,26 +4423,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ]),
       ),
-      const SizedBox(height: 10),
-      _settingsPanel(
-        title: 'Контроль точек CMYK',
-        child: _dotGainTable(),
-      ),
     ]);
   }
 
+  bool get _personalPrintConditions =>
+      widget.organizationAccess.organizationId == null;
+
+  bool get _personalPrintConditionsAllowed =>
+      _personalPrintConditions &&
+      widget.entitlements.plan == PlanTier.pro &&
+      widget.historyOwnerId != 'guest' &&
+      widget.historyOwnerId.trim().isNotEmpty;
+
+  String? get _printConditionWorkspaceId => _personalPrintConditions
+      ? (_personalPrintConditionsAllowed ? widget.historyOwnerId : null)
+      : widget.organizationAccess.organizationId;
+
+  PrintConditionService? get _printConditionService => _personalPrintConditions
+      ? (_personalPrintConditionsAllowed
+          ? widget.personalPrintConditionService
+          : null)
+      : widget.printConditionService;
+
   Future<void> _loadPrintConditions() async {
-    final organizationId = widget.organizationAccess.organizationId;
-    final service = widget.printConditionService;
-    if (organizationId == null || service == null) {
+    final request = ++_printConditionsRequest;
+    final workspaceId = _printConditionWorkspaceId;
+    final service = _printConditionService;
+    if (workspaceId == null || service == null) {
       if (mounted) {
         setState(() {
           _printConditions = const [];
           _printConditionsLoading = false;
           _canManagePrintConditions = false;
           _canAdministerPrintConditions = false;
-          _printConditionsError = organizationId == null
-              ? 'Условия печати принадлежат организации.'
+          _printConditionsError = workspaceId == null
+              ? null
               : 'Сервис условий печати не подключён.';
         });
       }
@@ -4470,160 +4470,102 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     try {
       final results = await Future.wait<Object>([
-        service.canManageConditions(organizationId),
-        service.canAdministerConditions(organizationId),
-        service.listConditions(organizationId, includeArchived: true),
+        service.canManageConditions(workspaceId),
+        service.canAdministerConditions(workspaceId),
+        service.listConditions(workspaceId, includeArchived: true),
       ]);
-      if (!mounted) return;
+      if (!mounted || request != _printConditionsRequest) return;
       setState(() {
         _canManagePrintConditions = results[0] as bool;
         _canAdministerPrintConditions = results[1] as bool;
         _printConditions = results[2] as List<PrintCondition>;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || request != _printConditionsRequest) return;
       setState(() {
+        _printConditions = const [];
         _canManagePrintConditions = false;
         _canAdministerPrintConditions = false;
-        _printConditionsError =
-            'Хранилище условий печати пока недоступно. Проверьте подключение и миграции 027–028.';
+        _printConditionsError = _personalPrintConditions
+            ? 'Не удалось загрузить личные профили. Проверьте подключение и повторите.'
+            : 'Хранилище условий печати пока недоступно. Проверьте подключение и миграции 027–028.';
       });
     } finally {
-      if (mounted) setState(() => _printConditionsLoading = false);
+      if (mounted && request == _printConditionsRequest) {
+        setState(() => _printConditionsLoading = false);
+      }
     }
   }
 
   Future<PrintConditionDraft?> _printConditionDraftDialog({
     required PrintConditionSource source,
-  }) async {
-    final machine = TextEditingController();
-    final material = TextEditingController();
-    final inks = TextEditingController(text: 'CMYK');
-    String? error;
-    final result = await showDialog<PrintConditionDraft>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text(
-            source == PrintConditionSource.iccImport
-                ? 'Профессиональный ICC'
-                : 'Быстрый профиль',
-          ),
-          content: SizedBox(
-            width: 520,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    source == PrintConditionSource.iccImport
-                        ? 'ICC уже проверен как выходной CMYK-профиль. Опишите реальное условие печати.'
-                        : 'Создаётся черновик. Для расчёта понадобятся шкала Trimatrix, откалиброванная камера и контрольные поля.',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      height: 1.4,
-                      color: Colors.black54,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    key: const ValueKey('print-condition-machine'),
-                    controller: machine,
-                    decoration: const InputDecoration(
-                      labelText: 'Печатная машина',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const ValueKey('print-condition-material'),
-                    controller: material,
-                    decoration: const InputDecoration(
-                      labelText: 'Материал',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const ValueKey('print-condition-inks'),
-                    controller: inks,
-                    decoration: const InputDecoration(
-                      labelText: 'Краски / режим',
-                    ),
-                  ),
-                  if (error != null) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      error!,
-                      style: const TextStyle(
-                        color: Colors.red,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Отмена'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (machine.text.trim().isEmpty ||
-                    material.text.trim().isEmpty ||
-                    inks.text.trim().isEmpty) {
-                  setDialogState(() {
-                    error = 'Заполните машину, материал и краски.';
-                  });
-                  return;
-                }
-                final machineName = machine.text.trim();
-                final materialName = material.text.trim();
-                final inkSet = inks.text.trim();
-                Navigator.pop(
-                  dialogContext,
-                  PrintConditionDraft(
-                    displayName: '$machineName · $materialName · $inkSet',
-                    machineName: machineName,
-                    materialName: materialName,
-                    inkSet: inkSet,
-                  ),
-                );
-              },
-              child: const Text('Создать черновик'),
-            ),
-          ],
-        ),
-      ),
-    );
-    // showDialog completes before the reverse route animation releases its fields.
-    // Wait for that animation, then release our explicitly supplied controllers.
-    await Future<void>.delayed(kThemeAnimationDuration);
-    machine.dispose();
-    material.dispose();
-    inks.dispose();
-    return result;
+    PrintCondition? existing,
+  }) =>
+      showDialog<PrintConditionDraft>(
+        context: context,
+        builder: (_) =>
+            PrintConditionDraftDialog(source: source, existing: existing),
+      );
+
+  Future<void> _editPrintCondition(PrintCondition condition) async {
+    final service = _printConditionService;
+    final personal = _personalPrintConditions;
+    final workspaceId = _printConditionWorkspaceId;
+    bool current() =>
+        mounted &&
+        workspaceId == _printConditionWorkspaceId &&
+        personal == _personalPrintConditions;
+    if (service == null ||
+        workspaceId == null ||
+        !_canManagePrintConditions ||
+        condition.status != PrintConditionStatus.draft ||
+        condition.usedInJobs ||
+        (personal ? condition.ownerUserId : condition.organizationId) !=
+            workspaceId) {
+      return;
+    }
+    final draft = await _printConditionDraftDialog(
+        source: condition.source, existing: condition);
+    if (draft == null || !current() || !_canManagePrintConditions) return;
+    setState(() => _printConditionsLoading = true);
+    try {
+      await service.updateDraft(
+          workspaceId: workspaceId, conditionId: condition.id, draft: draft);
+      if (current()) await _loadPrintConditions();
+    } catch (_) {
+      if (mounted && current()) {
+        await xpDlg(context, 'Профиль не сохранён',
+            'Проверьте соединение и права доступа, затем повторите.');
+      }
+    } finally {
+      if (current()) setState(() => _printConditionsLoading = false);
+    }
   }
 
   Future<void> _createQuickPrintCondition() async {
-    final organizationId = widget.organizationAccess.organizationId;
-    final service = widget.printConditionService;
-    if (organizationId == null || service == null) return;
+    final workspaceId = _printConditionWorkspaceId;
+    final personal = _personalPrintConditions;
+    final service = _printConditionService;
+    bool current() =>
+        mounted &&
+        workspaceId == _printConditionWorkspaceId &&
+        personal == _personalPrintConditions;
+    if (workspaceId == null || service == null || !_canManagePrintConditions) {
+      return;
+    }
     final draft = await _printConditionDraftDialog(
       source: PrintConditionSource.quickCamera,
     );
-    if (draft == null || !mounted) return;
+    if (draft == null || !current() || !_canManagePrintConditions) return;
     setState(() => _printConditionsLoading = true);
     try {
       await service.createQuickDraft(
-        organizationId: organizationId,
+        workspaceId: workspaceId,
         draft: draft,
       );
+      if (!mounted || !current()) return;
       await _loadPrintConditions();
-      if (mounted) {
+      if (mounted && current()) {
         await xpDlg(
           context,
           'Черновик создан',
@@ -4631,29 +4573,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && current()) {
         await xpDlg(
           context,
           'Черновик не создан',
-          'Операция доступна владельцу или сотруднику с функцией специалиста проверки. Проверьте миграцию 027.',
+          personal
+              ? 'Не удалось сохранить личный профиль. Проверьте соединение и повторите.'
+              : 'Операция доступна сотруднику с функцией специалиста проверки. Проверьте миграцию 027.',
         );
       }
     } finally {
-      if (mounted) setState(() => _printConditionsLoading = false);
+      if (current()) setState(() => _printConditionsLoading = false);
     }
   }
 
   Future<void> _importIccPrintCondition() async {
-    final organizationId = widget.organizationAccess.organizationId;
-    final service = widget.printConditionService;
-    if (organizationId == null || service == null) return;
+    final workspaceId = _printConditionWorkspaceId;
+    final personal = _personalPrintConditions;
+    final service = _printConditionService;
+    bool current() =>
+        mounted &&
+        workspaceId == _printConditionWorkspaceId &&
+        personal == _personalPrintConditions;
+    if (workspaceId == null || service == null || !_canManagePrintConditions) {
+      return;
+    }
     final file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: const ['icc', 'icm'],
     );
-    if (file == null || !mounted) return;
+    if (file == null || !mounted || !current()) return;
     final bytes = await file.readAsBytes();
-    if (!mounted) return;
+    if (!mounted || !current()) return;
     if (bytes.isEmpty) {
       await xpDlg(context, 'ICC не прочитан', 'Выбранный файл пуст.');
       return;
@@ -4670,34 +4621,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final draft = await _printConditionDraftDialog(
       source: PrintConditionSource.iccImport,
     );
-    if (draft == null || !mounted) return;
+    if (draft == null || !current() || !_canManagePrintConditions) return;
     setState(() => _printConditionsLoading = true);
     try {
       await service.createIccDraft(
-        organizationId: organizationId,
+        workspaceId: workspaceId,
         draft: draft,
         fileName: file.name,
         bytes: bytes,
         inspection: inspection,
       );
+      if (!mounted || !current()) return;
       await _loadPrintConditions();
-      if (mounted) {
+      if (mounted && current()) {
         await xpDlg(
           context,
           'ICC загружен',
-          'Профиль сохранён как черновик. Перед публикацией специалист проверяет условие печати и контрольный отпечаток.',
+          personal
+              ? 'Личный ICC сохранён как черновик. Проверка отпечатка и применение к расчёту пока не подключены.'
+              : 'Профиль сохранён как черновик. Перед публикацией специалист проверяет условие печати и контрольный отпечаток.',
         );
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && current()) {
         await xpDlg(
           context,
           'ICC не загружен',
-          'Не удалось сохранить профиль организации. Проверьте права специалиста и миграцию 027.',
+          personal
+              ? 'Не удалось сохранить личный ICC. Проверьте соединение и повторите.'
+              : 'Не удалось сохранить профиль организации. Проверьте права специалиста и миграцию 027.',
         );
       }
     } finally {
-      if (mounted) setState(() => _printConditionsLoading = false);
+      if (current()) setState(() => _printConditionsLoading = false);
     }
   }
 
@@ -4711,10 +4667,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _PrintConditionAction.deletePermanently => 'Удалить профиль навсегда?',
     };
     final message = switch (action) {
-      _PrintConditionAction.archive =>
-        '«${condition.displayName}» исчезнет из активного списка и новых работ. '
-            'История сохранится, а специалист сможет восстановить профиль из архива. '
-            'Администратор получит служебное уведомление.',
+      _PrintConditionAction.archive => _personalPrintConditions
+          ? '«${condition.displayName}» будет перемещён в личный архив. Его можно восстановить.'
+          : '«${condition.displayName}» исчезнет из активного списка и новых работ. '
+              'История сохранится, а специалист сможет восстановить профиль из архива. '
+              'Администратор получит служебное уведомление.',
       _PrintConditionAction.restore =>
         '«${condition.displayName}» вернётся в активный список с прежним статусом.',
       _PrintConditionAction.deletePermanently =>
@@ -4756,8 +4713,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     PrintCondition condition,
     _PrintConditionAction action,
   ) async {
-    final service = widget.printConditionService;
-    if (service == null) return;
+    final service = _printConditionService;
+    final personal = _personalPrintConditions;
+    final workspaceId = _printConditionWorkspaceId;
+    bool current() =>
+        mounted &&
+        workspaceId == _printConditionWorkspaceId &&
+        personal == _personalPrintConditions;
+    if (service == null ||
+        workspaceId == null ||
+        (personal ? condition.ownerUserId : condition.organizationId) !=
+            workspaceId ||
+        (action == _PrintConditionAction.deletePermanently
+            ? !_canAdministerPrintConditions
+            : !_canManagePrintConditions)) {
+      return;
+    }
     setState(() => _printConditionsLoading = true);
     try {
       switch (action) {
@@ -4768,12 +4739,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           await service.restoreCondition(condition.id);
           break;
         case _PrintConditionAction.deletePermanently:
-          await service.deleteConditionPermanently(condition.id);
+          await service.deleteConditionPermanently(condition.id,
+              workspaceId: workspaceId);
           break;
       }
-      await _loadPrintConditions();
+      if (current()) await _loadPrintConditions();
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       final message = switch (action) {
         _PrintConditionAction.archive =>
           'Профиль может убрать в архив только сотрудник с функцией специалиста проверки.',
@@ -4783,9 +4755,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ? 'Профиль уже использовался в работе и должен остаться в истории.'
             : 'Окончательное удаление доступно администратору только для неиспользованного архивного профиля.',
       };
-      await xpDlg(context, 'Действие не выполнено', message);
+      await xpDlg(
+          context,
+          'Действие не выполнено',
+          personal
+              ? 'Не удалось изменить личный профиль. Проверьте подключение и повторите.'
+              : message);
     } finally {
-      if (mounted) setState(() => _printConditionsLoading = false);
+      if (current()) setState(() => _printConditionsLoading = false);
     }
   }
 
@@ -4800,7 +4777,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       );
     }
-    final organizationId = widget.organizationAccess.organizationId;
+    if (_personalPrintConditions && !_personalPrintConditionsAllowed) {
+      return _settingsPanel(
+        title: 'Условия печати',
+        child: const Text(
+            'Личные профили печати доступны в тарифе Pro после входа в аккаунт.'),
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -4809,15 +4792,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Профиль всегда относится к конкретной машине, краскам и материалу. '
-                'Заказчику показываются только опубликованные условия, назначенные его работе.',
-                style: TextStyle(fontSize: 11, height: 1.4),
+              Text(
+                _personalPrintConditions
+                    ? 'Личные профили машины, красок и материала сохраняются в приватном хранилище аккаунта. Черновики не применяются к расчёту до проверки.'
+                    : 'Профиль всегда относится к конкретной машине, краскам и материалу. '
+                        'Заказчику показываются только опубликованные условия, назначенные его работе.',
+                style: const TextStyle(fontSize: 11, height: 1.4),
               ),
               const SizedBox(height: 12),
-              if (organizationId == null)
-                _notePanel('Сначала создайте или выберите организацию.')
-              else if (_canManagePrintConditions)
+              if (_canManagePrintConditions)
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -4840,7 +4823,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ],
                 )
-              else
+              else if (!_personalPrintConditions)
                 _notePanel(
                   _canAdministerPrintConditions
                       ? 'Профили создаёт и обслуживает специалист проверки. Администратор может окончательно удалить из архива только неиспользованный профиль.'
@@ -4892,7 +4875,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   : 'Активных профилей нет',
               child: Text(
                 _showArchivedPrintConditions
-                    ? 'Удалённые специалистом профили появятся здесь.'
+                    ? (_personalPrintConditions
+                        ? 'Ваши архивные профили появятся здесь.'
+                        : 'Удалённые специалистом профили появятся здесь.')
                     : 'Откройте архив или создайте новый профиль.',
                 style: const TextStyle(fontSize: 11, height: 1.4),
               ),
@@ -4949,6 +4934,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _printConditionCard(PrintCondition condition) {
     final white = condition.mediaWhitePoint;
+    final parameters = condition.parameters;
+    final measuredWhite = parameters.materialWhitePoint;
     final evidence = condition.source == PrintConditionSource.iccImport
         ? condition.iccEvidence == null
             ? 'ICC ещё не прикреплён'
@@ -4968,18 +4955,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _infoRow('Машина', condition.machineName),
             _infoRow('Материал', condition.materialName),
             _infoRow('Краски', condition.inkSet),
+            if (parameters.method != null)
+              _infoRow('Способ печати', parameters.method!.label),
+            if (parameters.materialType != null)
+              _infoRow('Тип материала', parameters.materialType!.label),
+            if (parameters.channels.values.any((row) => !row.isEmpty))
+              _infoRow('Цели CMYK', 'Заданы в профиле'),
+            if (measuredWhite != null)
+              _infoRow('Белая точка материала',
+                  'L* ${measuredWhite.l} · a* ${measuredWhite.a} · b* ${measuredWhite.b}'),
+            if (parameters.whitePointMeasurementCondition != null)
+              _infoRow('Условия измерения',
+                  parameters.whitePointMeasurementCondition!),
+            if (parameters.paperWhiteness != null)
+              _infoRow('Белизна бумаги', '${parameters.paperWhiteness}'),
             _infoRow('Данные', evidence),
             if (white != null)
               _infoRow(
                 'Точка белого',
                 'L* ${white.l.toStringAsFixed(1)} · a* ${white.a.toStringAsFixed(1)} · b* ${white.b.toStringAsFixed(1)}',
               ),
-            _infoRow(
-              'Заказчикам',
-              condition.customerSelectable
-                  ? 'доступен после назначения работе'
-                  : 'не опубликован',
-            ),
+            if (!_personalPrintConditions)
+              _infoRow(
+                'Заказчикам',
+                condition.customerSelectable
+                    ? 'доступен после назначения работе'
+                    : 'не опубликован',
+              ),
             if (condition.status == PrintConditionStatus.archived &&
                 condition.usedInJobs)
               const Padding(
@@ -5011,6 +5013,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (condition.status != PrintConditionStatus.archived) {
       if (!_canManagePrintConditions) return const [];
       return [
+        if (condition.status == PrintConditionStatus.draft &&
+            !condition.usedInJobs)
+          OutlinedButton.icon(
+            key: ValueKey('edit-print-condition-${condition.id}'),
+            onPressed: _printConditionsLoading
+                ? null
+                : () => _editPrintCondition(condition),
+            icon: const Icon(Icons.edit_outlined, size: 18),
+            label: const Text('Редактировать'),
+          ),
         OutlinedButton.icon(
           key: ValueKey('archive-print-condition-${condition.id}'),
           onPressed: _printConditionsLoading
@@ -5062,21 +5074,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return actions;
   }
 
-  Widget _densitySection() {
-    return _settingsPanel(
-      title: 'Оптические плотности CMYK',
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        _densityTable(),
-        const SizedBox(height: 10),
-        _numberGrid(const [
-          _NumberSpec('Допуск плашки', '0.10'),
-          _NumberSpec('Допуск баланса', '0.08'),
-          _NumberSpec('Минимум белого', '0.05'),
-          _NumberSpec('Сухой оттиск мин', '20'),
+  Widget _densitySection() => _settingsPanel(
+        title: 'Оптические плотности CMYK',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text(
+              'Целевые плотности, TVI и допуски задаются отдельно для каждого профиля условий печати. Без профиля сравнение работает как раньше.'),
+          const SizedBox(height: 8),
+          XpBtn(
+              label: 'Открыть условия печати',
+              onPressed: () => _selectSection(7)),
         ]),
-      ]),
-    );
-  }
+      );
 
   Widget _barcodeSection() {
     return _settingsPanel(
@@ -5142,6 +5150,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
               'Работает Триматрикс. Настройка быстрой проверки не применяется.',
               style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
+          const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: XpBtn(
+              key: const ValueKey('pdf-color-proof-placeholder'),
+              label: 'Цветопроба PDF',
+              onPressed: () => xpDlg(
+                  context, 'Цветопроба PDF', 'Цветопроба PDF — в разработке'),
+            ),
+          ),
         ],
       ),
     );
@@ -5443,37 +5461,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _dotGainTable() {
-    return _table(
-      headers: const ['Канал', 'Точки', '25%', '50%', '75%', '100%'],
-      rows: _dotRows
-          .map((r) => [
-                '${r.name} (${r.channel})',
-                '${r.nominalDot}%',
-                '+${r.dot25.toStringAsFixed(1)}',
-                '+${r.dot50.toStringAsFixed(1)}',
-                '+${r.dot75.toStringAsFixed(1)}',
-                '+${r.dot100.toStringAsFixed(1)}',
-              ])
-          .toList(),
-    );
-  }
-
-  Widget _densityTable() {
-    return _table(
-      headers: const ['Канал', 'Цель', 'Мин.', 'Макс.', 'Комментарий'],
-      rows: _densityRows
-          .map((r) => [
-                r.channel,
-                r.target.toStringAsFixed(2),
-                r.min.toStringAsFixed(2),
-                r.max.toStringAsFixed(2),
-                r.comment,
-              ])
-          .toList(),
-    );
-  }
-
   Widget _barcodeTable() {
     return _table(
       headers: const ['Формат', 'Мин.', 'Макс.', 'Проверка'],
@@ -5715,25 +5702,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _numberGrid(List<_NumberSpec> specs) {
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: specs.map((spec) {
-        return SizedBox(
-          width: 180,
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(spec.label,
-                style: const TextStyle(fontSize: 10, color: Colors.black54)),
-            const SizedBox(height: 3),
-            XpInput(placeholder: spec.value),
-          ]),
-        );
-      }).toList(),
-    );
-  }
-
   Widget _infoRow(String label, String value) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 7),
@@ -5815,7 +5783,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           await CompareSettingsService.resetColorSettings();
           if (mounted) {
             setState(() {
-              _colorProfile = 'ISO Coated v2 / FOGRA39';
               _colorMeasurementSettings = ColorMeasurementSettings.defaults;
               _compareSettings = _compareSettings.copyWith(
                   deltaEdgeTolerancePx:
@@ -6176,45 +6143,10 @@ class _SettingsGroup {
   const _SettingsGroup(this.title, this.sections);
 }
 
-class _DotGainRow {
-  final String name;
-  final String channel;
-  final int nominalDot;
-  final double dot25;
-  final double dot50;
-  final double dot75;
-  final double dot100;
-  const _DotGainRow(
-    this.name,
-    this.channel,
-    this.nominalDot,
-    this.dot25,
-    this.dot50,
-    this.dot75,
-    this.dot100,
-  );
-}
-
-class _DensityRow {
-  final String channel;
-  final double target;
-  final double min;
-  final double max;
-  final String comment;
-  const _DensityRow(
-      this.channel, this.target, this.min, this.max, this.comment);
-}
-
 class _BarcodeRule {
   final String format;
   final double minScale;
   final double maxScale;
   final String check;
   const _BarcodeRule(this.format, this.minScale, this.maxScale, this.check);
-}
-
-class _NumberSpec {
-  final String label;
-  final String value;
-  const _NumberSpec(this.label, this.value);
 }
