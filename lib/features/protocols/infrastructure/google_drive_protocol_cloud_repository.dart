@@ -252,8 +252,10 @@ class GoogleDriveProtocolCloudRepository
           const JsonEncoder.withIndent('  ').convert(protocol.toJson()),
       'Протокол.txt': ProtocolBundle.report(protocol),
     }.entries) {
+      // Drive appProperties count UTF-8 bytes, including the property key.
+      final internalName = entry.key == 'Протокол.txt' ? 'report.txt' : entry.key;
       await storage.upload(CloudAssetUpload(
-          id: _assetId('protocol-${protocol.id}-${entry.key}'),
+          id: _assetId('protocol-${protocol.id}-$internalName'),
           name: entry.key,
           mimeType:
               entry.key.endsWith('.json') ? 'application/json' : 'text/plain',

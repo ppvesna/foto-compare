@@ -21,6 +21,91 @@ class _Authorization implements GoogleDriveAuthorization {
 }
 
 void main() {
+  test('Drive upload appProperties fit 124 UTF-8 bytes with UUIDs', () async {
+    const owner = 'a4d40748-d330-49ef-a6c1-8c8ed322b646';
+    const protocolId = 'c1051b63-cc45-4683-81e6-74ae9b52bba8';
+    const referenceId = '06bf359f-1606-46d4-bb55-143ca16e71b1';
+    final protocol = CheckProtocol(
+        id: protocolId,
+        ownerUserId: owner,
+        referenceId: referenceId,
+        createdAt: DateTime.utc(2026),
+        score: 90,
+        verdict: 'OK',
+        refSize: '1x1',
+        cmpSize: '1x1',
+        labId: '-',
+        labMatch: null,
+        stages: const []);
+    final uploaded = <String, Map<String, dynamic>>{};
+    var folderProperties = 0;
+    String? rowBody;
+    final client = MockClient((req) async {
+      if (req.method == 'GET' && req.url.path == '/drive/v3/files') {
+        final q = req.url.queryParameters['q']!;
+        return http.Response(
+            jsonEncode({
+              'files': [
+                if (q.contains("name = 'Trimatrix'")) {'id': 'root'},
+                if (rowBody != null && q.contains('trimatrixArchive'))
+                  {'id': 'row'},
+              ]
+            }),
+            200);
+      }
+      if (req.method == 'GET' && req.url.path == '/drive/v3/files/row') {
+        return http.Response.bytes(utf8.encode(rowBody!), 200);
+      }
+      expect(req.method, 'POST');
+      final isFile = req.url.path == '/upload/drive/v3/files';
+      Map<String, dynamic> metadata;
+      if (isFile) {
+        final body = utf8.decode(req.bodyBytes, allowMalformed: true);
+        final boundary = req.headers['content-type']!.split('boundary=').last;
+        final parts = body.split('--$boundary');
+        metadata = jsonDecode(parts[1].split('\r\n\r\n').last.trim());
+        if (metadata['name'] == 'Запись индекса.json') {
+          rowBody = parts[2].split('\r\n\r\n').last.trim();
+        }
+        uploaded[metadata['name'] as String] = metadata;
+      } else {
+        expect(req.url.path, '/drive/v3/files');
+        metadata = jsonDecode(req.body);
+      }
+      final properties = (metadata['appProperties'] as Map?) ?? {};
+      if (!isFile) folderProperties += properties.length;
+      for (final entry in properties.entries) {
+        final size = utf8.encode(entry.key as String).length +
+            utf8.encode(entry.value as String).length;
+        expect(size, lessThanOrEqualTo(124),
+            reason: '${metadata['name']}: ${entry.key} = $size UTF-8 bytes');
+      }
+      return http.Response(
+          jsonEncode({'id': 'file-${uploaded.length}-$folderProperties'}), 200);
+    });
+    final repo = GoogleDriveProtocolCloudRepository(
+        storage: GoogleDriveCloudStorage(
+            clientId: 'test',
+            authorization: _Authorization(),
+            httpClient: client),
+        ownerUserId: owner);
+    await repo.saveProtocol(protocol,
+        referenceImage: Uint8List.fromList([0xff, 0xd8, 0xff, 1]),
+        sampleImage: Uint8List.fromList([0xff, 0xd8, 0xff, 2]),
+        previewPng: Uint8List.fromList([0x89, 0x50, 0x4e, 0x47]));
+    expect(folderProperties, greaterThan(0));
+    expect(uploaded, hasLength(6));
+    expect(uploaded['Протокол.txt']!['mimeType'], 'text/plain');
+    expect(uploaded['Протокол.txt']!['appProperties']['trimatrixAssetId'],
+        'users/$owner/protocol-$protocolId-report.txt');
+    expect(uploaded['protocol.json']!['appProperties']['trimatrixAssetId'],
+        'users/$owner/protocol-$protocolId-protocol.json');
+    expect(
+        uploaded['Запись индекса.json']!['appProperties'].keys,
+        containsAll(
+            ['trimatrixAssetId', 'trimatrixRecord', 'trimatrixArchive']));
+  });
+
   test(
       'physical Drive duplicates agree across list, retry and ZIP, or report conflict',
       () async {
