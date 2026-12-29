@@ -19,6 +19,7 @@ import '../features/print_proofing/presentation/print_condition_draft_dialog.dar
 import '../services/calibration_settings_service.dart';
 import '../features/protocols/protocols.dart';
 import '../services/compare_settings_service.dart';
+import '../services/ocr_service.dart';
 import '../widgets/auth_text_field.dart';
 import '../widgets/xp_widgets.dart';
 import 'camera_calibration_screen.dart';
@@ -196,27 +197,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return const StorageSettingsScope.guest();
   }
 
-  static const _sections = [
-    _SettingsSection('Аккаунт', 'профиль пользователя'),
-    _SettingsSection('Доступ', 'план, роль и лимиты'),
-    _SettingsSection('Тариф и оплата', 'срок, сумма и реквизиты'),
-    _SettingsSection('Организация', 'команда и заказчики'),
-    _SettingsSection('Камера', 'профили рабочих мест'),
-    _SettingsSection('Калибровка', 'точки, лупа и магнит'),
-    _SettingsSection('Цвет', 'CMYK точки и Delta E'),
-    _SettingsSection('Условия печати', 'машина, материал и профиль'),
-    _SettingsSection('Плотности', 'оптические плотности CMYK'),
-    _SettingsSection('Штрихкоды', 'EAN, QR, DataMatrix'),
-    _SettingsSection('Проверка', 'уровни анализа'),
-    _SettingsSection('Хранение', 'история и облако'),
-  ];
+  static const _sections = {
+    0: _SettingsSection('Аккаунт', 'профиль пользователя'),
+    1: _SettingsSection('Доступ', 'план, роль и лимиты'),
+    2: _SettingsSection('Тариф и оплата', 'срок, сумма и реквизиты'),
+    3: _SettingsSection('Организация', 'команда и заказчики'),
+    4: _SettingsSection('Камера', 'профили рабочих мест'),
+    5: _SettingsSection('Калибровка', 'точки, лупа и магнит'),
+    6: _SettingsSection('Цвет', 'CMYK точки и Delta E'),
+    7: _SettingsSection('Условия печати', 'машина, материал и профиль'),
+    9: _SettingsSection('Штрихкоды', 'EAN, QR, DataMatrix'),
+    10: _SettingsSection('Проверка', 'уровни анализа'),
+    11: _SettingsSection('Хранение', 'история и облако'),
+  };
 
   // Keep the original section indices stable for callers and for save/reset.
   static const _groups = [
     _SettingsGroup('Аккаунт и доступ', [0, 1, 2]),
     _SettingsGroup('Организация', [3]),
     _SettingsGroup('Камера и калибровка', [4, 5]),
-    _SettingsGroup('Контроль печати', [6, 7, 8, 9, 10]),
+    _SettingsGroup('Контроль печати', [6, 7, 9, 10]),
     _SettingsGroup('Хранение', [11]),
   ];
 
@@ -226,9 +226,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
-    if (widget.initialSection >= 0 &&
-        widget.initialSection < _sections.length) {
-      _section = widget.initialSection;
+    // A legacy link to densities now opens the single print profile editor.
+    final initialSection =
+        widget.initialSection == 8 ? 7 : widget.initialSection;
+    if (_sections.containsKey(initialSection)) {
+      _section = initialSection;
     }
     _loadCalibrationSettings();
     _loadCompareSettings();
@@ -749,10 +751,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 for (final index in group.sections)
                   Tooltip(
-                    message: _sections[index].subtitle,
+                    message: _sections[index]!.subtitle,
                     child: ChoiceChip(
                       key: ValueKey('settings-tab-$index'),
-                      label: Text(_sections[index].title),
+                      label: Text(_sections[index]!.title),
                       selected: _section == index,
                       showCheckmark: false,
                       selectedColor: AppTheme.surfaceMuted,
@@ -796,7 +798,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (_section == 5) _calibrationSection(),
                 if (_section == 6) _colorSection(),
                 if (_section == 7) _printConditionsSection(),
-                if (_section == 8) _densitySection(),
                 if (_section == 9) _barcodeSection(),
                 if (_section == 10) _inspectionSection(),
                 if (_section == 11) _storageSection(),
@@ -804,7 +805,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
-        if (_section > 3 && _section != 7 && _section != 8)
+        if (_section > 3 && _section != 7)
           Container(
             width: double.infinity,
             padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
@@ -4801,7 +4802,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ? null
                           : _createQuickPrintCondition,
                       icon: const Icon(Icons.camera_alt_outlined, size: 18),
-                      label: const Text('Быстрый профиль'),
+                      label: const Text('Ручной профиль'),
                     ),
                     OutlinedButton.icon(
                       key: const ValueKey('import-icc-print-condition'),
@@ -4849,7 +4850,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _settingsPanel(
             title: 'Профилей пока нет',
             child: const Text(
-              'Создайте быстрый черновик по шкале Trimatrix или загрузите профессиональный выходной ICC/ICM.',
+              'Создайте ручной профиль или загрузите профессиональный выходной ICC/ICM.',
               style: TextStyle(fontSize: 11, height: 1.4),
             ),
           )
@@ -4931,7 +4932,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ? 'ICC ещё не прикреплён'
             : 'ICC ${condition.iccEvidence!.version} · ${condition.iccEvidence!.dataColorSpace.trim()}'
         : condition.quickEvidence == null
-            ? 'ожидает шкалу и фотографию'
+            ? 'ручные параметры, без подтверждения измерениями'
             : 'ΔE ср. ${condition.quickEvidence!.averageDeltaE?.toStringAsFixed(1) ?? '—'} · max ${condition.quickEvidence!.maximumDeltaE?.toStringAsFixed(1) ?? '—'}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -4940,7 +4941,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _infoRow('Источник', condition.source.label),
+            _infoRow('Источник',
+                condition.source == PrintConditionSource.quickCamera &&
+                        condition.quickEvidence == null
+                    ? 'Ручной профиль'
+                    : condition.source.label),
             _infoRow('Статус', condition.status.label),
             _infoRow('Машина', condition.machineName),
             _infoRow('Материал', condition.materialName),
@@ -4951,6 +4956,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _infoRow('Тип материала', parameters.materialType!.label),
             if (parameters.channels.values.any((row) => !row.isEmpty))
               _infoRow('Цели CMYK', 'Заданы в профиле'),
+            if (parameters.visualWhitePercent != null)
+              _infoRow('White · визуально',
+                  '${parameters.visualWhitePercent!.round()}%'),
             if (measuredWhite != null)
               _infoRow('Белая точка материала',
                   'L* ${measuredWhite.l} · a* ${measuredWhite.a} · b* ${measuredWhite.b}'),
@@ -5064,32 +5072,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return actions;
   }
 
-  Widget _densitySection() => _settingsPanel(
-        title: 'Оптические плотности CMYK',
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text(
-              'Целевые плотности, TVI и допуски задаются отдельно для каждого профиля условий печати. Без профиля сравнение работает как раньше.'),
-          const SizedBox(height: 8),
-          XpBtn(
-              label: 'Открыть условия печати',
-              onPressed: () => _selectSection(7)),
-        ]),
-      );
-
   Widget _barcodeSection() {
     return _settingsPanel(
       title: 'Штрихкоды и маркировка',
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _toggleRow(
-          'Проверять штрихкоды',
-          'поиск EAN, QR, DataMatrix, Code 128',
-          _compareSettings.barcodeEnabled,
-          (v) => setState(() => _compareSettings =
-              _compareSettings.copyWith(barcodeEnabled: v)),
-        ),
-        _toggleRow(
           'Сверять значение кода',
-          'ошибка, если код читается, но значение отличается от эталона',
+          'При включённом анализе штрихкодов сравнивать прочитанные значения с эталоном.',
           _compareSettings.barcodeValueMatch,
           (v) => setState(() => _compareSettings =
               _compareSettings.copyWith(barcodeValueMatch: v)),
@@ -5142,15 +5131,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
               style: TextStyle(fontSize: 12, color: Colors.black54),
             ),
           const SizedBox(height: 16),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: XpBtn(
-              key: const ValueKey('pdf-color-proof-placeholder'),
-              label: 'Цветопроба PDF',
-              onPressed: () => xpDlg(
-                  context, 'Цветопроба PDF', 'Цветопроба PDF — в разработке'),
-            ),
+          _toggleRow(
+            'Цветопроба PDF',
+            'Показывать загрузку PDF в меню эталона и цветопробу в меню образца.',
+            _compareSettings.pdfProofEnabled,
+            (value) => setState(() {
+              _compareSettings =
+                  _compareSettings.copyWith(pdfProofEnabled: value);
+            }),
           ),
+          const SizedBox(height: 16),
+          _toggleRow(
+            'Анализ штрихкодов',
+            'Распознавание EAN, QR, DataMatrix, Code 128. Сверка значений — по настройке в разделе «Штрихкоды».',
+            _compareSettings.barcodeEnabled,
+            (value) => setState(() {
+              _compareSettings =
+                  _compareSettings.copyWith(barcodeEnabled: value);
+            }),
+          ),
+          if (OcrService.isAllowed(widget.entitlements)) ...[
+            const SizedBox(height: 16),
+            _toggleRow(
+              'Распознавание и сверка текста (OCR)',
+              OcrService.isAvailable
+                  ? 'Сравнивать распознанные слова и числа эталона и образца.'
+                  : 'На этой платформе OCR пока недоступен. Настройка сохраняется.',
+              _compareSettings.ocrEnabled,
+              (value) => setState(() {
+                _compareSettings = _compareSettings.copyWith(ocrEnabled: value);
+              }),
+            ),
+          ],
         ],
       ),
     );
@@ -5740,7 +5752,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final section = _section;
     final scope = _storageScope;
     final ok = await xpConfirm(context, 'Сбросить?',
-        'Вернуть базовые настройки раздела «${_sections[section].title}»? Остальные разделы не изменятся.');
+        'Вернуть базовые настройки раздела «${_sections[section]!.title}»? Остальные разделы не изменятся.');
     if (!ok ||
         !mounted ||
         _section != section ||
@@ -5767,13 +5779,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
             });
           }
         case 10:
-          await CompareSettingsService.resetInspectionSettings();
+          final resetOcr = OcrService.isAllowed(widget.entitlements);
+          await CompareSettingsService.resetInspectionSettings(resetOcr: resetOcr);
           if (mounted) {
             setState(() {
               _compareSettings = _compareSettings.copyWith(
                 fastComparisonEnabled:
                     CompareSettings.defaults.fastComparisonEnabled,
                 trimatrixEnabled: CompareSettings.defaults.trimatrixEnabled,
+                pdfProofEnabled: CompareSettings.defaults.pdfProofEnabled,
+                barcodeEnabled: CompareSettings.defaults.barcodeEnabled,
+                ocrEnabled: resetOcr ? CompareSettings.defaults.ocrEnabled : null,
               );
             });
           }

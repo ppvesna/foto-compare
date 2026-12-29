@@ -20,11 +20,12 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(1440, 1000));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    Future<void> open() async {
+    Future<void> open(int section) async {
       await tester.pumpWidget(MaterialApp(
         home: Scaffold(
           body: SettingsScreen(
-            initialSection: 9,
+            key: ValueKey(section),
+            initialSection: section,
             entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
             organizationAccess: OrganizationAccess.personal(),
             accountProfileService: MockAccountProfileService(),
@@ -40,32 +41,50 @@ void main() {
         .map((s) => s.value)
         .toList();
 
-    Future<void> saveAndReopen() async {
+    Future<void> saveAndReopen(int section) async {
       await tester.tap(find.text('Сохранить'));
       await tester.pumpAndSettle();
       expect(find.text('Настройки сохранены'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
-      await open();
+      await open(section);
     }
 
-    await open();
-    expect(values(), [true, true]);
+    await open(10);
+    expect(values(), [false, false, false, true, true]);
+    expect(find.text('Анализ штрихкодов'), findsOneWidget);
+    expect(find.text('Сверять значение кода'), findsNothing);
+    expect(find.byKey(const ValueKey('barcode-analysis-placeholder')),
+        findsNothing);
+    await tester.tap(find.byType(Switch).at(3));
+    await tester.pumpAndSettle();
+    await saveAndReopen(10);
+    expect(values(), [false, false, false, false, true]);
+    var loaded = await CompareSettingsService.load();
+    expect(loaded.barcodeEnabled, isFalse);
+    expect(loaded.barcodeValueMatch, isTrue);
+
+    await open(9);
+    expect(values(), [true]);
+    expect(find.text('Анализ штрихкодов'), findsNothing);
     expect(find.text('Мин.'), findsNothing);
     expect(find.text('Макс.'), findsNothing);
-    await tester.tap(find.byType(Switch).at(0));
+    await tester.tap(find.byType(Switch).first);
     await tester.pumpAndSettle();
-    await tester.tap(find.byType(Switch).at(1));
+    await saveAndReopen(9);
+    expect(values(), [false]);
+    loaded = await CompareSettingsService.load();
+    expect(loaded.barcodeEnabled, isFalse);
+    expect(loaded.barcodeValueMatch, isFalse);
+
+    await open(10);
+    await tester.tap(find.byType(Switch).at(3));
     await tester.pumpAndSettle();
-    await saveAndReopen();
-    expect(values(), [false, false]);
-    await tester.tap(find.byType(Switch).at(0));
-    await tester.pumpAndSettle();
-    await saveAndReopen();
-    expect(values(), [true, false]);
+    await saveAndReopen(10);
+    expect(values(), [false, false, false, true, true]);
     await CompareSettingsService.resetInspectionSettings();
     await CompareSettingsService.resetColorSettings();
-    final loaded = await CompareSettingsService.load();
+    loaded = await CompareSettingsService.load();
     expect(loaded.barcodeEnabled, isTrue);
     expect(loaded.barcodeValueMatch, isFalse);
   });
@@ -189,16 +208,18 @@ void main() {
       }
       expect(group(5), findsNothing);
       expectSelected(3, 10);
-      for (var i = 6; i <= 10; i++) {
+      for (final i in [6, 7, 9, 10]) {
         expect(tab(i), findsOneWidget);
       }
+      expect(tab(8), findsNothing);
+      expect(find.text('Плотности'), findsNothing);
       expect(find.text('Быстрая проверка'), findsOneWidget);
       await tap(tab(6));
       expectSelected(3, 6);
       expect(find.text('Формула Delta E'), findsOneWidget);
       expect(find.text('Сбросить'), findsOneWidget);
-      await tap(tab(8));
-      expectSelected(3, 8);
+      await tap(tab(7));
+      expectSelected(3, 7);
       expect(find.text('Сбросить'), findsNothing);
       await tap(group(0));
       expectSelected(0, 0);
@@ -211,6 +232,10 @@ void main() {
       expectSelected(1, null);
       expect(
           find.byKey(const ValueKey('settings-internal-tabs')), findsNothing);
+      await open(8); // Legacy densities link redirects to print conditions.
+      expectSelected(3, 7);
+      expect(tab(8), findsNothing);
+      expect(find.text('Условия печати'), findsAtLeastNWidgets(1));
       await open(4); // Preserve camera deep link and calibration tab.
       expectSelected(2, 4);
       expect(find.text('Профили камер'), findsOneWidget);
@@ -301,7 +326,11 @@ void main() {
     await CompareSettingsService.save(const CompareSettings(
         deltaEdgeTolerancePx: 1,
         fastComparisonEnabled: true,
-        trimatrixEnabled: true));
+        trimatrixEnabled: true,
+        pdfProofEnabled: true,
+        barcodeEnabled: false,
+        barcodeValueMatch: false,
+        ocrEnabled: false));
     var storageChanges = 0;
     Future<void> open(int section) async {
       await tester.pumpWidget(MaterialApp(
@@ -350,6 +379,10 @@ void main() {
         CompareSettings.defaults.deltaEdgeTolerancePx);
     expect(comparison.fastComparisonEnabled, isTrue);
     expect(comparison.trimatrixEnabled, isTrue);
+    expect(comparison.pdfProofEnabled, isTrue);
+    expect(comparison.barcodeEnabled, isFalse);
+    expect(comparison.barcodeValueMatch, isFalse);
+    expect(comparison.ocrEnabled, isFalse);
     expect((await CalibrationSettingsService.load()).loupeZoom, 12);
     await expectCloudAndCameraUnchanged();
     await CompareSettingsService.save(
@@ -364,6 +397,7 @@ void main() {
         CalibrationPointSettings.defaults.magnetMaxShiftPx);
     expect((await CompareSettingsService.load()).deltaEdgeTolerancePx, 1);
     expect((await CompareSettingsService.load()).trimatrixEnabled, isTrue);
+    expect((await CompareSettingsService.load()).pdfProofEnabled, isTrue);
     await expectCloudAndCameraUnchanged();
     await open(10); // Inspection resets its switches, not the color tolerance.
     await reset();
@@ -371,6 +405,10 @@ void main() {
     expect(inspection.deltaEdgeTolerancePx, 1);
     expect(inspection.fastComparisonEnabled, isFalse);
     expect(inspection.trimatrixEnabled, isFalse);
+    expect(inspection.pdfProofEnabled, isFalse);
+    expect(inspection.barcodeEnabled, isTrue);
+    expect(inspection.barcodeValueMatch, isFalse);
+    expect(inspection.ocrEnabled, isTrue);
     await expectCloudAndCameraUnchanged();
     for (final section in [8, 9]) {
       await open(section);
@@ -415,24 +453,28 @@ void main() {
     await tester.pumpWidget(screen());
     await tester.pumpAndSettle();
     expect(find.text('Быстрая проверка'), findsOneWidget);
-    expect(find.byType(Switch), findsNWidgets(2));
+    expect(find.byType(Switch), findsNWidgets(5));
     expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
     expect(find.text('Грубый уровень'), findsNothing);
     expect(find.text('Качество JPEG'), findsNothing);
     expect(find.text('AI заключение'), findsNothing);
     expect(find.text('Триматрикс'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('pdf-color-proof-placeholder')));
+    expect(find.text('Цветопроба PDF'), findsOneWidget);
+    expect(find.text('Анализ штрихкодов'), findsOneWidget);
+    expect(find.text('Распознавание и сверка текста (OCR)'), findsOneWidget);
+    final switches = find.byType(Switch);
+    for (var i = 0; i < 3; i++) {
+      expect(tester.widget<Switch>(switches.at(i)).value, isFalse);
+    }
+    expect(tester.widget<Switch>(switches.at(3)).value, isTrue);
+    expect(tester.widget<Switch>(switches.at(4)).value, isTrue);
+    await tester.tap(switches.at(2));
     await tester.pumpAndSettle();
-    expect(find.text('Цветопроба PDF — в разработке'), findsOneWidget);
-    expect(usage.snapshot.used, 3);
-    await tester.tap(find.text('ОК'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
-    expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
     final beforeSave = await CompareSettingsService.load();
     expect(beforeSave.fastComparisonEnabled, isFalse);
     expect(beforeSave.trimatrixEnabled, isFalse);
-    await tester.tap(find.byType(Switch).last);
+    expect(beforeSave.pdfProofEnabled, isFalse);
+    await tester.tap(switches.at(1));
     await tester.pumpAndSettle();
     expect(
         find.text(
@@ -445,11 +487,94 @@ void main() {
     final saved = await CompareSettingsService.load();
     expect(saved.fastComparisonEnabled, isTrue);
     expect(saved.trimatrixEnabled, isTrue);
+    expect(saved.pdfProofEnabled, isTrue);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(screen());
     await tester.pumpAndSettle();
-    expect(tester.widget<Switch>(find.byType(Switch).first).value, isTrue);
+    for (var i = 0; i < 3; i++) {
+      expect(tester.widget<Switch>(switches.at(i)).value, isTrue);
+    }
+    await tester.tap(switches.at(2));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    final disabled = await CompareSettingsService.load();
+    expect(disabled.fastComparisonEnabled, isTrue);
+    expect(disabled.trimatrixEnabled, isTrue);
+    expect(disabled.pdfProofEnabled, isFalse);
+    expect(disabled.barcodeEnabled, isTrue);
+    expect(disabled.ocrEnabled, isTrue);
+    expect(usage.snapshot.used, 3);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('OCR switch is paid-only, persists and preserves other settings',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const label = 'Распознавание и сверка текста (OCR)';
+
+    Future<void> open(EntitlementSnapshot entitlements) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SettingsScreen(
+            initialSection: 10,
+            entitlements: entitlements,
+            organizationAccess: OrganizationAccess.personal(),
+            accountProfileService: MockAccountProfileService(),
+            onAccessChanged: () async {},
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> save() async {
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+    }
+
+    final pro = EntitlementSnapshot.forPlan(PlanTier.pro);
+    await open(pro);
+    expect(find.text(label), findsOneWidget);
     expect(tester.widget<Switch>(find.byType(Switch).last).value, isTrue);
+    await tester.tap(find.byType(Switch).last);
+    await tester.pumpAndSettle();
+    await save();
+    expect((await CompareSettingsService.load()).ocrEnabled, isFalse);
+    await open(pro);
+    expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
+
+    for (final free in [
+      EntitlementSnapshot.forPlan(PlanTier.free),
+      EntitlementSnapshot.legacyCompatible(),
+    ]) {
+      await open(free);
+      expect(find.text(label), findsNothing);
+      expect(find.byType(Switch), findsNWidgets(4));
+      await tester.tap(find.text('Сбросить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Да'));
+      await tester.pumpAndSettle();
+      expect((await CompareSettingsService.load()).ocrEnabled, isFalse);
+    }
+
+    await open(EntitlementSnapshot.forPlan(PlanTier.enterprise));
+    expect(find.text(label), findsOneWidget);
+    expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
+    await tester.tap(find.byType(Switch).last);
+    await tester.pumpAndSettle();
+    await save();
+    final saved = await CompareSettingsService.load();
+    expect(saved.ocrEnabled, isTrue);
+    expect(saved.barcodeEnabled, isTrue);
+    expect(saved.barcodeValueMatch, isTrue);
+    expect(saved.pdfProofEnabled, isFalse);
+    expect(saved.trimatrixEnabled, isFalse);
+    expect(saved.fastComparisonEnabled, isFalse);
     expect(tester.takeException(), isNull);
   });
 

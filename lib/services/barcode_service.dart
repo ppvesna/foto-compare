@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart'
 import '../features/protocols/domain/check_protocol.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:path_provider/path_provider.dart';
+import 'barcode_web_stub.dart' if (dart.library.js_interop) 'barcode_web.dart'
+    as browser;
 
 class _FormatSpec {
   final double nominalWidthMm;
@@ -68,11 +70,11 @@ class BarcodeResult {
 }
 
 class BarcodeService {
-  // The existing ML Kit scanner is implemented only on Android and iOS.
-  static bool get isAvailable =>
-      !kIsWeb &&
-      (defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.iOS);
+  // ML Kit on Android/iOS; local ZXing-WASM reader in browsers.
+  static bool get isAvailable => kIsWeb
+      ? browser.isBrowserBarcodeAvailable
+      : defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS;
 
   static const notChecked = CheckProtocolStage(
     name: 'Штрихкоды / QR',
@@ -105,7 +107,8 @@ class BarcodeService {
       return _stage(
           'Недоступно', 'не проверялись', 'Этап не входит в текущий план.');
     }
-    if (!isAvailable) {
+    if (!isAvailable ||
+        (kIsWeb && (await browser.browserBarcodeFormats()).isEmpty)) {
       return _stage('Недоступно', 'не проверялись',
           'Распознавание штрихкодов недоступно на этой платформе.');
     }
@@ -181,8 +184,39 @@ class BarcodeService {
   }
 
   static Future<List<BarcodeResult>> scanImage(Uint8List bytes) async {
-    // ML Kit — нативный плагин (Android/iOS), в браузере нет реализации
     if (!isAvailable) return [];
+    if (kIsWeb) {
+      final codes = await browser.scanBrowserBarcodes(bytes);
+      return [
+        for (final code in codes)
+          BarcodeResult(
+            value: code.value,
+            displayFormat: switch (code.format) {
+              'ean_13' => 'EAN-13',
+              'ean_8' => 'EAN-8',
+              'upc_a' => 'UPC-A',
+              'upc_e' => 'UPC-E',
+              'code_128' => 'Code 128',
+              'code_39' => 'Code 39',
+              'code_93' => 'Code 93',
+              'qr_code' => 'QR Code',
+              'data_matrix' => 'DataMatrix',
+              'pdf417' => 'PDF417',
+              'itf' => 'ITF',
+              'codabar' => 'Codabar',
+              'aztec' => 'Aztec',
+              _ => code.format,
+            },
+            widthPx: code.widthPx,
+            heightPx: code.heightPx,
+            // Browser pixels are not a calibrated physical measurement.
+            scalePct: 0,
+            minPct: 0,
+            maxPct: 0,
+          ),
+      ];
+    }
+    // ML Kit — native scanner, unchanged on Android/iOS.
     File? tmp;
     BarcodeScanner? scanner;
     try {

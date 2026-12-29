@@ -1131,6 +1131,12 @@ class _MainShellState extends State<MainShell> {
             storageSettingsScope:
                 _storageScopeFor(_organizationAccess, user?.id),
             historyOwnerId: user?.id ?? 'guest',
+            printConditionService: organizationId != null
+                ? SupabasePrintConditionService(Supabase.instance.client)
+                : user != null && _entitlements.plan == PlanTier.pro
+                    ? PersonalPrintConditionService(Supabase.instance.client,
+                        ownerUserId: user.id)
+                    : null,
             executorName: nickname.isNotEmpty ? nickname : displayName,
             personalRetry: organizationId == null ? _personalRetry : null,
             onOpenPersonalChecks:

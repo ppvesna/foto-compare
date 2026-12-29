@@ -1,8 +1,13 @@
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, defaultTargetPlatform, TargetPlatform;
+import '../features/billing/domain/entitlement.dart';
+import '../features/protocols/domain/check_protocol.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:path_provider/path_provider.dart';
+import 'ocr_web_stub.dart' if (dart.library.js_interop) 'ocr_web.dart'
+    as browser;
 
 class OcrBlock {
   final String text;
@@ -30,15 +35,88 @@ class TextDiff {
     required this.similarity,
   });
 
-  bool get allOk => missing.isEmpty && extra.isEmpty;
+  bool get allOk => similarity == 100 && missing.isEmpty && extra.isEmpty;
 }
 
 class OcrService {
+  static bool isAllowed(EntitlementSnapshot entitlements) =>
+      entitlements.plan != PlanTier.free &&
+      entitlements.allows(ProductCapability.ocr);
+
+  static bool get isAvailable => kIsWeb
+      ? browser.isBrowserOcrAvailable
+      : (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  static const notChecked = CheckProtocolStage(
+    name: 'Текст / OCR',
+    status: 'Не проверено',
+    metric: 'нет данных',
+    comment: 'Распознавание текста ещё не выполнено.',
+  );
+
+  static CheckProtocolStage _stage(
+          String status, String metric, String comment) =>
+      CheckProtocolStage(
+          name: notChecked.name,
+          status: status,
+          metric: metric,
+          comment: comment);
+
+  static Future<CheckProtocolStage> check(
+    Uint8List reference,
+    Uint8List sample, {
+    required EntitlementSnapshot entitlements,
+    required bool enabled,
+    Future<OcrResult> Function(Uint8List)? recognizeImage,
+  }) async {
+    if (!isAllowed(entitlements)) {
+      return _stage(
+          'Недоступно', 'не проверялся', 'OCR не входит в текущий план.');
+    }
+    if (!enabled) {
+      return _stage('Отключено', 'не проверялся',
+          'Распознавание текста отключено в настройках.');
+    }
+    if (!isAvailable && recognizeImage == null) {
+      return _stage('Недоступно', 'не проверялся',
+          'Распознавание текста недоступно на этой платформе.');
+    }
+    final scan = recognizeImage ?? recognize;
+    try {
+      // The native service uses a timestamp-based temporary filename.
+      // Keep the two recognitions sequential so they cannot overwrite it.
+      final ref = await scan(reference).timeout(const Duration(seconds: 15));
+      final cmp = await scan(sample).timeout(const Duration(seconds: 15));
+      if (ref.hasError || cmp.hasError) {
+        return _stage('Не проверено', 'ошибка распознавания',
+            'Не удалось распознать текст на одном или обоих изображениях.');
+      }
+      if (_tokenize(ref.fullText).isEmpty || _tokenize(cmp.fullText).isEmpty) {
+        return _stage('Не распознано', 'нет текста для сверки',
+            'На одном или обоих изображениях нет распознанного текста.');
+      }
+      final diff = compareTexts(ref.fullText, cmp.fullText);
+      return _stage(
+          diff.allOk ? 'OK' : 'Внимание',
+          '${diff.similarity.toStringAsFixed(1)}%',
+          diff.allOk
+              ? 'Текст совпадает по распознанным словам и числам.'
+              : 'Есть пропущенные или лишние слова и числа.');
+    } catch (_) {
+      return _stage('Не проверено', 'ошибка распознавания',
+          'Не удалось выполнить распознавание текста.');
+    }
+  }
+
   static Future<OcrResult> recognize(Uint8List bytes) async {
-    // ML Kit — нативный плагин (Android/iOS), в браузере нет реализации
+    // Local Tesseract on the web; existing ML Kit on Android/iOS.
     if (kIsWeb) {
-      return const OcrResult('', [],
-          error: 'Распознавание текста недоступно в веб-версии');
+      try {
+        return await browser.recognizeBrowserText(bytes);
+      } catch (error) {
+        return OcrResult('', [], error: error.toString());
+      }
     }
     File? tmp;
     TextRecognizer? recognizer;
@@ -48,7 +126,8 @@ class OcrService {
           File('${dir.path}/ocr_${DateTime.now().millisecondsSinceEpoch}.jpg');
       await tmp.writeAsBytes(bytes);
 
-      // latin охватывает латиницу + кириллицу в ML Kit v2
+      // Существующая модель Latin; сверка сохраняет Unicode,
+      // но набор распознаваемых письменностей зависит от модели.
       recognizer = TextRecognizer(script: TextRecognitionScript.latin);
       final inputImage = InputImage.fromFilePath(tmp.path);
       final recognized = await recognizer.processImage(inputImage);
@@ -84,7 +163,7 @@ class OcrService {
     final cmpWords = _tokenize(cmp);
 
     if (refWords.isEmpty && cmpWords.isEmpty) {
-      return const TextDiff(missing: [], extra: [], similarity: 100);
+      return const TextDiff(missing: [], extra: [], similarity: 0);
     }
     if (refWords.isEmpty) {
       return TextDiff(missing: [], extra: cmpWords, similarity: 0);
@@ -93,34 +172,62 @@ class OcrService {
       return TextDiff(missing: refWords, extra: [], similarity: 0);
     }
 
-    final refFreq = <String, int>{};
-    final cmpFreq = <String, int>{};
-    for (final w in refWords) {
-      refFreq[w] = (refFreq[w] ?? 0) + 1;
+    // Strip the equal prefix/suffix first, then align the remaining tokens
+    // in order. A reordered token is reported as missing at its old position
+    // and extra at its new position rather than being counted as a match.
+    var prefix = 0;
+    final commonLength =
+        refWords.length < cmpWords.length ? refWords.length : cmpWords.length;
+    while (prefix < commonLength && refWords[prefix] == cmpWords[prefix]) {
+      prefix++;
     }
-    for (final w in cmpWords) {
-      cmpFreq[w] = (cmpFreq[w] ?? 0) + 1;
+    var suffix = 0;
+    while (suffix < commonLength - prefix &&
+        refWords[refWords.length - suffix - 1] ==
+            cmpWords[cmpWords.length - suffix - 1]) {
+      suffix++;
     }
-
-    int matched = 0;
-    for (final w in refFreq.keys) {
-      matched += _min(refFreq[w]!, cmpFreq[w] ?? 0);
-    }
-
+    final refMiddle = refWords.sublist(prefix, refWords.length - suffix);
+    final cmpMiddle = cmpWords.sublist(prefix, cmpWords.length - suffix);
     final missing = <String>[];
-    for (final w in refFreq.keys) {
-      final diff = refFreq[w]! - (cmpFreq[w] ?? 0);
-      for (int i = 0; i < diff; i++) {
-        missing.add(w);
-      }
-    }
-
     final extra = <String>[];
-    for (final w in cmpFreq.keys) {
-      final diff = cmpFreq[w]! - (refFreq[w] ?? 0);
-      for (int i = 0; i < diff; i++) {
-        extra.add(w);
+    var matched = prefix + suffix;
+
+    final m = refMiddle.length;
+    final n = cmpMiddle.length;
+    // Bound the quadratic alignment for exceptionally long OCR outputs.
+    // Conservatively report the unmatched middle rather than risk a false OK
+    // or an excessive allocation on a browser/mobile device.
+    if (m == 0 || n == 0 || (m + 1) * (n + 1) > 4000000) {
+      missing.addAll(refMiddle);
+      extra.addAll(cmpMiddle);
+    } else {
+      // Longest common subsequence; preserves insertion/deletion alignment
+      // while requiring the original order of words/numbers.
+      final lcs = List.generate(m + 1, (_) => Uint32List(n + 1));
+      for (var i = m - 1; i >= 0; i--) {
+        for (var j = n - 1; j >= 0; j--) {
+          final down = lcs[i + 1][j];
+          final right = lcs[i][j + 1];
+          lcs[i][j] = refMiddle[i] == cmpMiddle[j]
+              ? 1 + lcs[i + 1][j + 1]
+              : (down >= right ? down : right);
+        }
       }
+      var i = 0, j = 0;
+      while (i < m && j < n) {
+        if (refMiddle[i] == cmpMiddle[j]) {
+          matched++;
+          i++;
+          j++;
+        } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+          missing.add(refMiddle[i++]);
+        } else {
+          extra.add(cmpMiddle[j++]);
+        }
+      }
+      missing.addAll(refMiddle.skip(i));
+      extra.addAll(cmpMiddle.skip(j));
     }
 
     final total = refWords.length + cmpWords.length;
@@ -130,13 +237,18 @@ class OcrService {
   }
 
   static List<String> _tokenize(String text) {
-    return text
-        .toLowerCase()
-        .replaceAll(RegExp(r'[^\w\s]'), ' ')
-        .split(RegExp(r'\s+'))
-        .where((w) => w.length > 1)
+    // Keep Unicode letters, combining marks, numbers and single-character
+    // tokens. Internal separators are part of dates, decimals and lot codes;
+    // do not split them into an unordered bag of words or drop the separator.
+    // Whitespace around a separator (often introduced by OCR) is immaterial.
+    const word = r'[\p{L}\p{N}][\p{L}\p{M}\p{N}\p{Pc}]*';
+    const separator = r'[.\-,/:+#\\\u2010-\u2015\u2212]';
+    final pattern = RegExp(
+        '(?:(?:[+\\-\\u2212][.,]?|[.,])(?=\\p{N}))?$word(?:\\s*(?:$separator\\s*)+$word)*',
+        unicode: true);
+    return pattern
+        .allMatches(text.toLowerCase())
+        .map((match) => match.group(0)!.replaceAll(RegExp(r'\s+'), ''))
         .toList();
   }
-
-  static int _min(int a, int b) => a < b ? a : b;
 }

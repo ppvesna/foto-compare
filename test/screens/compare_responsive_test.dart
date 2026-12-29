@@ -857,6 +857,14 @@ void main() {
         findsNothing,
       );
     }
+    final nextSample = tester.widget<IconButton>(
+        find.byKey(const ValueKey('comparison-next-sample')));
+    expect(nextSample.onPressed, isNull);
+    expect((nextSample.icon as Icon).icon, Icons.arrow_forward_rounded);
+    expect(nextSample.style!.foregroundColor!.resolve({WidgetState.disabled}),
+        const Color(0xFFA9BEC3));
+    expect(nextSample.style!.foregroundColor!.resolve({}),
+        const Color(0xFFD5E2E5));
     final settings =
         find.byKey(const ValueKey('comparison-open-settings-action'));
     expect(settings, findsOneWidget);

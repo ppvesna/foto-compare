@@ -28,6 +28,7 @@ class _PrintConditionDraftDialogState extends State<PrintConditionDraftDialog> {
   final _rows = <PrintInkChannel, Map<String, TextEditingController>>{};
   PrintMethod? _method;
   PrintMaterialType? _materialType;
+  double? _visualWhitePercent;
   String? _error;
 
   bool get _identityReadOnly => widget.existing?.organizationId != null;
@@ -40,8 +41,8 @@ class _PrintConditionDraftDialogState extends State<PrintConditionDraftDialog> {
     'tvi-50': 'TVI 50%',
     'tvi-25': 'TVI 25%',
     'tvi-5': 'TVI 5%',
-    'tvi-tolerance': '± п.п.',
-    'minimum-dot': 'Мин. растр %',
+    'minimum-dot': 'Min %',
+    'tvi-tolerance': '±TVI',
   };
 
   @override
@@ -55,6 +56,7 @@ class _PrintConditionDraftDialogState extends State<PrintConditionDraftDialog> {
     _inks.text = existing?.inkSet ?? 'CMYK';
     _method = parameters.method;
     _materialType = parameters.materialType;
+    _visualWhitePercent = parameters.visualWhitePercent;
     _whiteL.text = _format(parameters.materialWhitePoint?.l);
     _whiteA.text = _format(parameters.materialWhitePoint?.a);
     _whiteB.text = _format(parameters.materialWhitePoint?.b);
@@ -178,6 +180,7 @@ class _PrintConditionDraftDialogState extends State<PrintConditionDraftDialog> {
               ? null
               : _whiteCondition.text.trim(),
           paperWhiteness: _number(_whiteness, 'Белизна бумаги'),
+          visualWhitePercent: _visualWhitePercent,
         ),
       );
       if (!draft.isValid) {
@@ -254,13 +257,98 @@ class _PrintConditionDraftDialogState extends State<PrintConditionDraftDialog> {
         ),
       );
 
+  Widget _visualWhitePicker() {
+    final value = _visualWhitePercent ?? 100;
+    final gray = (value * 2.55).round();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: SizedBox(
+                height: 48,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      child: Container(
+                        height: 16,
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: [Color(0xFF999999), Colors.white],
+                          ),
+                          border: Border.all(color: Colors.black38),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ),
+                    ),
+                    SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 16,
+                        activeTrackColor: Colors.transparent,
+                        inactiveTrackColor: Colors.transparent,
+                        activeTickMarkColor: Colors.transparent,
+                        inactiveTickMarkColor: Colors.transparent,
+                        thumbColor: Colors.blueGrey,
+                        thumbShape:
+                            const RoundSliderThumbShape(enabledThumbRadius: 9),
+                      ),
+                      child: Slider(
+                        key: const ValueKey('print-condition-visual-white'),
+                        min: 60,
+                        max: 100,
+                        divisions: 40,
+                        value: value,
+                        label: '${value.round()}%',
+                        onChanged: (v) =>
+                            setState(() => _visualWhitePercent = v),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              key: const ValueKey('print-condition-white-preview'),
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: Color.fromARGB(255, gray, gray, gray),
+                border: Border.all(color: Colors.black38),
+              ),
+            ),
+          ],
+        ),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(_visualWhitePercent == null
+                ? 'Не задан'
+                : 'Условный оттенок: ${value.round()}%'),
+            TextButton(
+              key: const ValueKey('print-condition-white-set-clear'),
+              onPressed: () => setState(() => _visualWhitePercent =
+                  _visualWhitePercent == null ? value : null),
+              child: Text(_visualWhitePercent == null ? 'Задать' : 'Очистить'),
+            ),
+          ],
+        ),
+        const Text('Визуальная оценка, не измерение Lab и не калибровка.'),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) => AlertDialog(
         title: Text(widget.existing != null
             ? 'Редактировать профиль'
             : widget.source == PrintConditionSource.iccImport
                 ? 'Профессиональный ICC'
-                : 'Быстрый профиль'),
+                : 'Ручной профиль'),
         content: SizedBox(
           width: 970,
           child: SingleChildScrollView(
@@ -322,32 +410,38 @@ class _PrintConditionDraftDialogState extends State<PrintConditionDraftDialog> {
                   const SizedBox(height: 6),
                   _targetTable(),
                   const SizedBox(height: 16),
-                  Text('Белая точка материала (необязательно)',
+                  Text('White · Цвет материала',
                       style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 6),
-                  Wrap(spacing: 8, runSpacing: 8, children: [
-                    SizedBox(
-                        width: 100,
-                        child:
-                            _numeric('print-condition-white-l', 'L*', _whiteL)),
-                    SizedBox(
-                        width: 100,
-                        child:
-                            _numeric('print-condition-white-a', 'a*', _whiteA)),
-                    SizedBox(
-                        width: 100,
-                        child:
-                            _numeric('print-condition-white-b', 'b*', _whiteB)),
-                  ]),
-                  _text('print-condition-white-condition',
-                      'Условия измерения белой точки', _whiteCondition,
-                      hint: 'Например D50 · 2° · M1'),
-                  const SizedBox(height: 8),
-                  _numeric('print-condition-whiteness',
-                      'Белизна бумаги (справочно)', _whiteness),
-                  const SizedBox(height: 6),
+                  _visualWhitePicker(),
+                  ExpansionTile(
+                    key: const ValueKey('print-condition-measured-white'),
+                    title: const Text('Измеренные параметры (необязательно)'),
+                    initiallyExpanded: false,
+                    children: [
+                      Wrap(spacing: 8, runSpacing: 8, children: [
+                        SizedBox(
+                            width: 100,
+                            child: _numeric(
+                                'print-condition-white-l', 'L*', _whiteL)),
+                        SizedBox(
+                            width: 100,
+                            child: _numeric(
+                                'print-condition-white-a', 'a*', _whiteA)),
+                        SizedBox(
+                            width: 100,
+                            child: _numeric(
+                                'print-condition-white-b', 'b*', _whiteB)),
+                      ]),
+                      _text('print-condition-white-condition',
+                          'Условия измерения белой точки', _whiteCondition,
+                          hint: 'Например D50 · 2° · M1'),
+                      const SizedBox(height: 8),
+                      _numeric('print-condition-whiteness',
+                          'Белизна бумаги (справочно)', _whiteness),
+                    ],
+                  ),
                   const Text(
-                      'Белизна не заменяет Lab. ICC необязателен. Черновик не применяется к сравнению.'),
+                      'ICC необязателен. Черновик не применяется к сравнению.'),
                 ]),
           ),
         ),

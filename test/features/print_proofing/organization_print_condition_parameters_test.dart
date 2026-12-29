@@ -96,6 +96,7 @@ void main() {
           materialWhitePoint: PrintMediaWhitePoint(l: 90, a: 0, b: -2),
           whitePointMeasurementCondition: 'M1',
           paperWhiteness: 120,
+          visualWhitePercent: 90,
         ));
     final created =
         await service.createQuickDraft(workspaceId: organization, draft: draft);
@@ -158,6 +159,7 @@ void main() {
     expect(identity(restored), ['Profile', 'Press', 'Paper', 'CMYK']);
     expect(restored.parameters.toJson(), edited.parameters.toJson());
     expect(restored.parameters.channels[PrintInkChannel.k], isNull);
+    expect(restored.parameters.visualWhitePercent, isNull);
     expect(restored.parameters.materialWhitePoint!.l, 92);
     expect((jsonDecode(objects[path]!) as Map).keys,
         unorderedEquals(['id', 'organizationId', 'parameters']));

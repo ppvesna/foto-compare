@@ -148,6 +148,7 @@ void main() {
           materialWhitePoint: PrintMediaWhitePoint(l: 91, a: -1, b: 0),
           whitePointMeasurementCondition: 'D50 · M1',
           paperWhiteness: 110,
+          visualWhitePercent: 93,
         ));
     await reloaded.updateDraft(
         workspaceId: 'account-a',
@@ -172,6 +173,7 @@ void main() {
         .singleWhere((p) => p.id == imported.id);
     expect(cleared.parameters.channels, isEmpty);
     expect(cleared.parameters.paperWhiteness, isNull);
+    expect(cleared.parameters.visualWhitePercent, isNull);
     expect(cleared.parameters.materialWhitePoint, isNull);
     expect(cleared.iccEvidence?.fileName, 'press.icc');
     await expectLater(

@@ -153,6 +153,8 @@ class PrintConditionParameters {
   final PrintMediaWhitePoint? materialWhitePoint;
   final String? whitePointMeasurementCondition;
   final double? paperWhiteness;
+  // Visual sRGB gray level, not a measured white point or paper whiteness.
+  final double? visualWhitePercent;
 
   const PrintConditionParameters({
     this.method,
@@ -161,12 +163,17 @@ class PrintConditionParameters {
     this.materialWhitePoint,
     this.whitePointMeasurementCondition,
     this.paperWhiteness,
+    this.visualWhitePercent,
   });
 
   bool get isValid =>
       channels.values.every((v) => v.isValid) &&
       (materialWhitePoint?.isPlausible ?? true) &&
-      (paperWhiteness?.isFinite ?? true);
+      (paperWhiteness?.isFinite ?? true) &&
+      (visualWhitePercent == null ||
+          (visualWhitePercent!.isFinite &&
+              visualWhitePercent! >= 60 &&
+              visualWhitePercent! <= 100));
 
   Map<String, dynamic> toJson() => {
         if (method != null) 'method': method!.name,
@@ -181,6 +188,8 @@ class PrintConditionParameters {
         if (whitePointMeasurementCondition != null)
           'whitePointMeasurementCondition': whitePointMeasurementCondition,
         if (paperWhiteness != null) 'paperWhiteness': paperWhiteness,
+        if (visualWhitePercent != null)
+          'visualWhitePercent': visualWhitePercent,
       };
 
   factory PrintConditionParameters.fromJson(Map<String, dynamic> json) =>
@@ -204,6 +213,7 @@ class PrintConditionParameters {
         whitePointMeasurementCondition:
             json['whitePointMeasurementCondition'] as String?,
         paperWhiteness: (json['paperWhiteness'] as num?)?.toDouble(),
+        visualWhitePercent: (json['visualWhitePercent'] as num?)?.toDouble(),
       );
 }
 

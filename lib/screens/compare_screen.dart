@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
 import 'package:crypto/crypto.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
@@ -16,6 +17,8 @@ import '../features/capture/capture.dart';
 import '../features/color_analysis/color_analysis.dart';
 import '../features/organization/organization.dart';
 import '../features/production/production.dart';
+import '../features/print_proofing/print_proofing.dart';
+import '../features/print_proofing/presentation/pdf_proof_workspace.dart';
 import '../widgets/selection_outline.dart';
 import '../widgets/workspace_photo_background.dart';
 import '../widgets/xp_widgets.dart';
@@ -71,6 +74,8 @@ class CompareScreen extends StatefulWidget {
   final EntitlementSnapshot entitlements;
   final OrganizationAccess organizationAccess;
   final CustomerDirectoryService? customerDirectoryService;
+  final PrintConditionService? printConditionService;
+  final Future<XFile?> Function()? pdfPicker;
   final ProductionJobService? productionJobService;
   final ProtocolCloudRepository? protocolCloudRepository;
   final JobReferenceRepository? jobReferenceRepository;
@@ -97,6 +102,8 @@ class CompareScreen extends StatefulWidget {
     required this.entitlements,
     required this.organizationAccess,
     this.customerDirectoryService,
+    this.printConditionService,
+    this.pdfPicker,
     this.productionJobService,
     this.protocolCloudRepository,
     this.jobReferenceRepository,
@@ -144,7 +151,7 @@ class _CompareScreenState extends State<CompareScreen> {
   DateTime? _inspectionDecisionAt;
   AiAnalysis? _aiResult;
   CheckProtocolStage _barcodeStage = BarcodeService.notChecked;
-  TextDiff? _textDiff;
+  CheckProtocolStage _ocrStage = OcrService.notChecked;
   LabFingerprint? _refLabFingerprint;
   LabFingerprint? _cmpLabFingerprint;
   double? _labFingerprintMatch;
@@ -330,6 +337,222 @@ class _CompareScreenState extends State<CompareScreen> {
   CameraCaptureSettings _cameraCaptureSettings = CameraCaptureSettings.defaults;
   CameraCalibrationProfile? _cameraCalibrationProfile;
   CameraCalibrationProfile? _comparisonCameraProfile;
+  PrintCondition? _selectedPrintCondition;
+  Uint8List? _pdfReference;
+  String? _pdfName;
+  bool _pdfPicking = false;
+  bool _pdfProofActive = false;
+  bool _pdfProofEnabled = false;
+  int _pdfScopeRevision = 0;
+
+  String? get _printProfileScope =>
+      widget.organizationAccess.organizationId ??
+      (widget.entitlements.plan == PlanTier.pro &&
+              widget.historyOwnerId.isNotEmpty &&
+              widget.historyOwnerId != 'guest'
+          ? widget.historyOwnerId
+          : null);
+
+  bool get _canOpenPdfProof =>
+      !_comparing &&
+      !_aiLoading &&
+      !_exactDeltaEComputing &&
+      !_imageBusy &&
+      !_calibrating &&
+      !_stacking &&
+      !_productionDecisionBusy &&
+      _calStep == 0 &&
+      !_referenceRestorePending;
+
+  Future<void> _selectPrintProfile() async {
+    final service = widget.printConditionService;
+    final scope = _printProfileScope;
+    if (service == null || scope == null) {
+      await xpDlg(context, 'Профиль условий печати',
+          'Профили недоступны в текущей области доступа.');
+      return;
+    }
+    final scopeRevision = _pdfScopeRevision;
+    final profiles = service.listConditions(scope);
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Профиль условий печати'),
+        content: SizedBox(
+          width: 400,
+          child: FutureBuilder<List<PrintCondition>>(
+            future: profiles,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              if (snapshot.hasError) {
+                return const Text('Не удалось загрузить профили.');
+              }
+              return SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ListTile(
+                      key: const ValueKey('print-profile-none'),
+                      title: const Text('Не выбран'),
+                      trailing: _selectedPrintCondition == null
+                          ? const Icon(Icons.check)
+                          : null,
+                      onTap: () => Navigator.pop(context, ''),
+                    ),
+                    for (final p in snapshot.data ?? const <PrintCondition>[])
+                      if (p.status != PrintConditionStatus.archived)
+                        ListTile(
+                          key: ValueKey('print-profile-${p.id}'),
+                          title: Text(p.displayName),
+                          subtitle:
+                              Text('${p.materialName} · ${p.status.label}'),
+                          trailing: _selectedPrintCondition?.id == p.id
+                              ? const Icon(Icons.check)
+                              : null,
+                          onTap: () => Navigator.pop(context, p.id),
+                        ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Закрыть'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || selected == null || scopeRevision != _pdfScopeRevision) {
+      return;
+    }
+    if (selected.isEmpty) {
+      setState(() => _selectedPrintCondition = null);
+      return;
+    }
+    final available = await profiles;
+    if (!mounted || scopeRevision != _pdfScopeRevision) return;
+    setState(() => _selectedPrintCondition =
+        available.firstWhere((p) => p.id == selected));
+  }
+
+  Future<void> _pickPdfReference() async {
+    if (!_pdfProofEnabled ||
+        !_canOpenPdfProof ||
+        _pdfPicking ||
+        _pdfProofActive) {
+      return;
+    }
+    final scopeRevision = _pdfScopeRevision;
+    setState(() => _pdfPicking = true);
+    try {
+      final file = await (widget.pdfPicker?.call() ??
+          FilePicker.pickFile(
+              type: FileType.custom,
+              allowedExtensions: const ['pdf']).then((file) => file?.xFile));
+      if (file == null || !mounted || scopeRevision != _pdfScopeRevision) {
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (!mounted || scopeRevision != _pdfScopeRevision) return;
+      // Do not hand arbitrary HTML or images to the browser PDF viewer.
+      if (bytes.length < 5 || String.fromCharCodes(bytes.take(5)) != '%PDF-') {
+        await xpDlg(
+            context, 'PDF не прочитан', 'Выберите корректный PDF-файл.');
+        return;
+      }
+      if (!_pdfProofEnabled || !_canOpenPdfProof) return;
+      setState(() {
+        _pdfReference = bytes;
+        _pdfName = file.name;
+      });
+      if (mounted) {
+        await xpDlg(context, 'PDF-эталон загружен',
+            '${file.name} · Откройте «Цветопроба PDF» в меню образца.');
+      }
+    } catch (_) {
+      if (mounted && scopeRevision == _pdfScopeRevision) {
+        await xpDlg(context, 'PDF не прочитан', 'Не удалось открыть файл.');
+      }
+    } finally {
+      if (mounted && scopeRevision == _pdfScopeRevision) {
+        setState(() => _pdfPicking = false);
+      }
+    }
+  }
+
+  Future<void> _openPdfProof() async {
+    if (!_pdfProofEnabled ||
+        !_canOpenPdfProof ||
+        _pdfPicking ||
+        _pdfProofActive) {
+      return;
+    }
+    if (_pdfReference == null) {
+      await xpDlg(context, 'PDF-эталон не загружен',
+          'Сначала загрузите PDF-эталон через меню «⋯» эталона.');
+    } else {
+      setState(() => _pdfProofActive = true);
+    }
+  }
+
+  Widget _profileHudSelector(
+    String label,
+    String? name,
+    Key key,
+    VoidCallback onTap,
+  ) {
+    final value = name ?? 'Не выбран';
+    return Padding(
+      padding: const EdgeInsets.only(top: 5),
+      child: Tooltip(
+        message: '$label: $value',
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: key,
+            onTap: _canOpenPdfProof && !_pdfPicking ? onTap : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  PixelText(text: label, color: _hudGreenLabel, pixelSize: 1.2),
+                  const SizedBox(height: 3),
+                  Text(
+                    value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      height: 1.1,
+                      color: _hudGreenSecondary,
+                      fontWeight: FontWeight.w600,
+                      shadows: [Shadow(color: Colors.black, blurRadius: 3)],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _onPdfProofSetting() {
+    final enabled = CompareSettingsService.notifier.value.pdfProofEnabled;
+    if (!mounted || enabled == _pdfProofEnabled) return;
+    setState(() {
+      _pdfProofEnabled = enabled;
+      if (!enabled) _pdfProofActive = false;
+    });
+  }
 
   @override
   void initState() {
@@ -341,6 +564,8 @@ class _CompareScreenState extends State<CompareScreen> {
     _loadColorMeasurementSettings();
     _loadCameraCaptureSettings();
     _loadCameraCalibrationProfile();
+    CompareSettingsService.notifier.addListener(_onPdfProofSetting);
+    CompareSettingsService.load();
     _loadCustomerDirectory();
     _loadInspectionHistory();
     CalibrationSettingsService.notifier.addListener(_onCalibrationSettings);
@@ -417,6 +642,22 @@ class _CompareScreenState extends State<CompareScreen> {
   @override
   void didUpdateWidget(covariant CompareScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.historyOwnerId != widget.historyOwnerId ||
+        oldWidget.organizationAccess.organizationId !=
+            widget.organizationAccess.organizationId ||
+        oldWidget.entitlements.plan != widget.entitlements.plan ||
+        oldWidget.organizationAccess.role != widget.organizationAccess.role ||
+        !setEquals(oldWidget.organizationAccess.functions,
+            widget.organizationAccess.functions) ||
+        oldWidget.initialJob?.jobId != widget.initialJob?.jobId) {
+      _pdfScopeRevision++;
+      _selectedPrintCondition = null;
+      _pdfReference = null;
+      _pdfName = null;
+      _pdfProofActive = false;
+      _pdfPicking = false;
+    }
+
     if (oldWidget.protocolCloudRepository != widget.protocolCloudRepository) {
       _loadPersonalCloudProtocols();
     }
@@ -1423,6 +1664,7 @@ class _CompareScreenState extends State<CompareScreen> {
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_handleCtrlKey);
     CalibrationSettingsService.notifier.removeListener(_onCalibrationSettings);
+    CompareSettingsService.notifier.removeListener(_onPdfProofSetting);
     CameraCalibrationProfileService.activeProfileNotifier.removeListener(
       _onCameraCalibrationProfile,
     );
@@ -1472,7 +1714,7 @@ class _CompareScreenState extends State<CompareScreen> {
     _inspectionDecisionNote = '';
     _inspectionDecisionAt = null;
     _barcodeStage = BarcodeService.notChecked;
-    _textDiff = null;
+    _ocrStage = OcrService.notChecked;
     _refLabFingerprint = null;
     _cmpLabFingerprint = null;
     _labFingerprintMatch = null;
@@ -1738,7 +1980,13 @@ class _CompareScreenState extends State<CompareScreen> {
               _inspectionHistoryByProtocol.containsKey(_activeProtocolId)));
 
   Future<void> _runCompare() async {
-    if (_comparing || _aiLoading || _exactDeltaEComputing) return;
+    if (_pdfProofActive ||
+        _pdfPicking ||
+        _comparing ||
+        _aiLoading ||
+        _exactDeltaEComputing) {
+      return;
+    }
     if (!_allows(ProductCapability.runInspection)) {
       _showPlanRequired('Сравнение изображений');
       return;
@@ -1752,7 +2000,12 @@ class _CompareScreenState extends State<CompareScreen> {
       );
       return;
     }
-    if (!await _hasDailyCheckQuota() || !mounted) return;
+    if (!await _hasDailyCheckQuota() ||
+        !mounted ||
+        _pdfProofActive ||
+        _pdfPicking) {
+      return;
+    }
     if (!_hasRequiredJobContext) {
       xpDlg(
         context,
@@ -1785,7 +2038,7 @@ class _CompareScreenState extends State<CompareScreen> {
       if (!_isInspectionSpecialist || _result != null) return;
     }
     final comparisonSettings = await CompareSettingsService.load();
-    if (!mounted) return;
+    if (!mounted || _pdfProofActive || _pdfPicking) return;
     final comparisonPixelStep = comparisonSettings.pixelStepFor(
       fullComparisonAllowed: _allows(ProductCapability.exactDeltaE),
     );
@@ -1810,7 +2063,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _inspectionDecisionNote = '';
       _inspectionDecisionAt = null;
       _barcodeStage = BarcodeService.notChecked;
-      _textDiff = null;
+      _ocrStage = OcrService.notChecked;
       _refLabFingerprint = null;
       _cmpLabFingerprint = null;
       _labFingerprintMatch = null;
@@ -1898,38 +2151,24 @@ class _CompareScreenState extends State<CompareScreen> {
         _finishTimedStage(label: 'Штрихкоды и QR');
       }
 
-      if (_allows(ProductCapability.ocr)) {
+      final scanOcr = comparisonSettings.ocrEnabled &&
+          OcrService.isAllowed(widget.entitlements) &&
+          OcrService.isAvailable;
+      if (scanOcr) {
         _startTimedStage('Этап 3/4: проверяю текст OCR...');
         await _yieldUi();
-
-        Future<OcrResult> ocrSafe(Uint8List b) async {
-          try {
-            return await OcrService.recognize(b).timeout(
-              const Duration(seconds: 15),
-              onTimeout: () => const OcrResult('', [], error: 'Таймаут OCR'),
-            );
-          } catch (e) {
-            return OcrResult('', [], error: e.toString());
-          }
-        }
-
-        final ocrResults = await Future.wait([ocrSafe(ref), ocrSafe(cmp)]);
-        if (!mounted) return;
-        final ro = ocrResults[0];
-        final co = ocrResults[1];
-        setState(() {
-          _textDiff = (!ro.isEmpty || !co.isEmpty)
-              ? OcrService.compareTexts(ro.fullText, co.fullText)
-              : null;
-        });
-        _setCompareStatus(
-          _textDiff == null
-              ? 'OCR: распознанного текста для вычитки нет.'
-              : 'OCR: совпадение текста ${_textDiff!.similarity.toStringAsFixed(1)}%.',
-        );
+      }
+      final ocrStage = await OcrService.check(
+        ref,
+        cmp,
+        entitlements: widget.entitlements,
+        enabled: comparisonSettings.ocrEnabled,
+      );
+      if (!mounted) return;
+      setState(() => _ocrStage = ocrStage);
+      _setCompareStatus('OCR: ${ocrStage.status} · ${ocrStage.metric}.');
+      if (scanOcr) {
         _finishTimedStage(label: 'OCR / текст');
-      } else {
-        _setCompareStatus('OCR: этап не входит в текущий план.');
       }
 
       _startTimedStage('Этап 4/4: строю Lab ID и сохраняю протокол...');
@@ -2133,7 +2372,6 @@ class _CompareScreenState extends State<CompareScreen> {
     final colorOk = (r.maxDeltaE ?? 0) < 6 && (r.meanDeltaE ?? 0) < 3;
     final geometryOk =
         (r.geometryScore ?? 0) >= 96 && (r.geometryShiftPx ?? 0) <= 1.2;
-    final textOk = _textDiff == null || _textDiff!.allOk;
     final labOk = (_labFingerprintMatch ?? 100) >= 92;
 
     return [
@@ -2184,18 +2422,7 @@ class _CompareScreenState extends State<CompareScreen> {
         comment: _geometryStatusLine(r),
       ),
       _barcodeStage,
-      CheckProtocolStage(
-        name: 'Текст / OCR',
-        status: textOk ? 'OK' : 'Внимание',
-        metric: _textDiff == null
-            ? 'нет текста'
-            : '${_fmt(_textDiff!.similarity)}%',
-        comment: _textDiff == null
-            ? 'Распознанного текста для вычитки нет.'
-            : (_textDiff!.allOk
-                ? 'Текст совпадает по распознанным словам.'
-                : 'Есть пропущенные или лишние слова.'),
-      ),
+      _ocrStage,
       CheckProtocolStage(
         name: 'Lab ID',
         status: labOk ? 'OK' : 'Внимание',
@@ -3284,6 +3511,10 @@ class _CompareScreenState extends State<CompareScreen> {
       return;
     }
     switch (value) {
+      case 'pdfReference':
+        await _pickPdfReference();
+      case 'pdfProof':
+        await _openPdfProof();
       case 'cameraProfile':
         if (view == _WorkspaceView.sample) await _chooseSampleCameraProfile();
       case 'replace':
@@ -3325,14 +3556,26 @@ class _CompareScreenState extends State<CompareScreen> {
       ),
       child: Column(
         children: [
-          _workspaceCommandBar(),
-          Expanded(child: _hudWorkbench()),
-          if (_calStep != 0 ||
-              (_workspaceView == _WorkspaceView.comparison && _result == null))
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-              child: _activeParameterStrip(),
-            ),
+          if (_pdfProofActive && _pdfReference != null)
+            Expanded(
+                child: PdfProofWorkspace(
+              fileName: _pdfName!,
+              bytes: _pdfReference!,
+              profileName: _selectedPrintCondition?.displayName,
+              onChooseProfile: _selectPrintProfile,
+              onExit: () => setState(() => _pdfProofActive = false),
+            ))
+          else ...[
+            _workspaceCommandBar(),
+            Expanded(child: _hudWorkbench()),
+            if (_calStep != 0 ||
+                (_workspaceView == _WorkspaceView.comparison &&
+                    _result == null))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                child: _activeParameterStrip(),
+              ),
+          ],
         ],
       ),
     );
@@ -3501,7 +3744,9 @@ class _CompareScreenState extends State<CompareScreen> {
                     onPressed: _result != null && _canStartNextSample
                         ? _startNextSample
                         : null,
-                    style: _workspaceIconButtonStyle(),
+                    style: _workspaceIconButtonStyle(
+                      disabledForegroundColor: const Color(0xFFA9BEC3),
+                    ),
                     icon: const Icon(Icons.arrow_forward_rounded, size: 18),
                   ),
                 ],
@@ -3635,6 +3880,20 @@ class _CompareScreenState extends State<CompareScreen> {
                           : _cmpImg != null,
                       child: const Text('Изменить рамку'),
                     ),
+                    if (_pdfProofEnabled && view == _WorkspaceView.reference)
+                      PopupMenuItem(
+                        key: const ValueKey('reference-menu-pdf'),
+                        value: 'pdfReference',
+                        enabled: _canOpenPdfProof && !_pdfPicking,
+                        child: const Text('Загрузить PDF-эталон'),
+                      ),
+                    if (_pdfProofEnabled && view == _WorkspaceView.sample)
+                      PopupMenuItem(
+                        key: const ValueKey('sample-menu-pdf-proof'),
+                        value: 'pdfProof',
+                        enabled: _canOpenPdfProof && !_pdfPicking,
+                        child: const Text('Цветопроба PDF'),
+                      ),
                     if (view == _WorkspaceView.sample)
                       PopupMenuItem(
                         key: const ValueKey('sample-menu-camera-profile'),
@@ -3707,9 +3966,10 @@ class _CompareScreenState extends State<CompareScreen> {
     );
   }
 
-  ButtonStyle _workspaceIconButtonStyle() {
+  ButtonStyle _workspaceIconButtonStyle({Color? disabledForegroundColor}) {
     return IconButton.styleFrom(
       foregroundColor: const Color(0xFFD5E2E5),
+      disabledForegroundColor: disabledForegroundColor,
       minimumSize: const Size(38, 38),
       maximumSize: const Size(38, 38),
       backgroundColor: const Color(0x4D394F55),
@@ -3987,6 +4247,23 @@ class _CompareScreenState extends State<CompareScreen> {
                     ),
                   ),
                 ],
+              ),
+              _profileHudSelector(
+                'Профиль печати',
+                _selectedPrintCondition?.displayName,
+                const ValueKey('comparison-print-profile'),
+                _selectPrintProfile,
+              ),
+              _profileHudSelector(
+                'Профиль камеры',
+                _cameraCalibrationProfile == null
+                    ? null
+                    : _cameraCalibrationProfile!.enabled &&
+                            _cameraCalibrationProfile!.model != null
+                        ? _cameraCalibrationProfile!.name
+                        : '${_cameraCalibrationProfile!.name} (не готов)',
+                const ValueKey('comparison-camera-profile'),
+                _chooseSampleCameraProfile,
               ),
               if (_currentJobNumber.isNotEmpty)
                 line(
@@ -7277,10 +7554,8 @@ class _CompareScreenState extends State<CompareScreen> {
             _inspectorSection('OCR и коды', [
               _checkRow(
                 'OCR',
-                _textDiff == null
-                    ? 'нет данных'
-                    : '${_textDiff!.similarity.toStringAsFixed(0)}%',
-                _textDiff != null,
+                _ocrStage.status == 'OK' ? _ocrStage.metric : _ocrStage.status,
+                _ocrStage.status == 'OK',
               ),
               _checkRow(
                 'Штрихкоды',
