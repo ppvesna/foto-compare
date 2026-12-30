@@ -53,9 +53,9 @@ void main() {
     expect(guestSettings.syncOriginals, isFalse);
     expect(
       organizationDefaults.primaryLocation,
-      AssetStorageLocation.supabaseStorage,
+      AssetStorageLocation.device,
     );
-    expect(organizationDefaults.syncOriginals, isTrue);
+    expect(organizationDefaults.syncOriginals, isFalse);
 
     await StorageSettingsService.save(
       const StorageSettings(
@@ -73,7 +73,7 @@ void main() {
     );
     expect(
       (await StorageSettingsService.load(scope: organization)).primaryLocation,
-      AssetStorageLocation.supabaseStorage,
+      AssetStorageLocation.device,
     );
   });
 
@@ -92,7 +92,21 @@ void main() {
     );
 
     final loaded = await StorageSettingsService.load(scope: organization);
-    expect(loaded.primaryLocation, AssetStorageLocation.supabaseStorage);
+    expect(loaded.primaryLocation, AssetStorageLocation.device);
+  });
+
+  test('old Supabase organization preferences become device-only', () async {
+    SharedPreferences.setMockInitialValues({
+      'storage.organization.org.primaryLocation': 'supabaseStorage',
+      'storage.organization.org.syncProtocolMetadata': true,
+      'storage.organization.org.syncPreviews': true,
+      'storage.organization.org.syncOriginals': true,
+    });
+    final loaded = await StorageSettingsService.load(
+        scope: StorageSettingsScope.organization('org'));
+    expect(loaded.primaryLocation, AssetStorageLocation.device);
+    expect(loaded.syncProtocolMetadata, isFalse);
+    expect(loaded.syncOriginals, isFalse);
   });
 
   test('mock cloud storage supports a deterministic asset lifecycle', () async {

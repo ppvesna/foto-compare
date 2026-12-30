@@ -5,7 +5,8 @@ import '../domain/job_reference_repository.dart';
 import '../domain/layout_profile.dart';
 import '../domain/saved_reference.dart';
 
-class SupabaseJobReferenceRepository implements JobReferenceRepository {
+class SupabaseJobReferenceRepository
+    implements JobReferenceRepository, OrganizationJobReferenceUpload {
   final SupabaseClient client;
   final CloudStorage storage;
 
@@ -61,6 +62,10 @@ class SupabaseJobReferenceRepository implements JobReferenceRepository {
     required String jobId,
     required SavedReferenceProfile reference,
   }) async {
+    if ((await storage.connection()).state != CloudConnectionState.connected ||
+        storage.location != AssetStorageLocation.organizationDrive) {
+      throw StateError('Сервер организации не подключён.');
+    }
     final format = detectImageAssetFormat(reference.bytes);
     final assetId =
         'reference-${_safeAssetPart(reference.id)}.${format.extension}';

@@ -758,6 +758,7 @@ class _CompareScreenState extends State<CompareScreen> {
   Future<void> _initializePersonalReferences() async {
     await _loadSavedReference();
     await _loadPersonalCloudProtocols();
+    if (mounted) _resendOrganizationPending();
     final retry = widget.personalRetry;
     if (mounted &&
         retry != null &&
@@ -840,6 +841,7 @@ class _CompareScreenState extends State<CompareScreen> {
 
     if (oldWidget.protocolCloudRepository != widget.protocolCloudRepository) {
       _loadPersonalCloudProtocols();
+      _resendOrganizationPending();
     }
     if (oldWidget.organizationAccess.organizationId !=
         widget.organizationAccess.organizationId) {
@@ -1053,7 +1055,9 @@ class _CompareScreenState extends State<CompareScreen> {
     if (organizationId != null && jobId != null && jobId.isNotEmpty) {
       final repository = widget.jobReferenceRepository;
       var loadedFromCloud = false;
-      if (repository != null) {
+      final hasPendingReference = await _references.isJobUploadPending(jobId);
+      if (hasPendingReference) active = await _references.loadForJob(jobId);
+      if (repository != null && active == null) {
         try {
           final cloudReference = await repository.loadActive(
             organizationId: organizationId,
@@ -1106,6 +1110,10 @@ class _CompareScreenState extends State<CompareScreen> {
               jobId: jobId,
               reference: active,
             );
+            if (repository is OrganizationJobReferenceUpload) {
+              await _references.bindToJob(
+                  jobId: jobId, referenceId: active.id, pendingUpload: false);
+            }
           } catch (_) {
             // Local recovery remains valid while cloud synchronization waits.
           }
@@ -1154,6 +1162,19 @@ class _CompareScreenState extends State<CompareScreen> {
     final jobId = _cloudJobId;
     if (organizationId == null || jobId == null || jobId.isEmpty) return;
     final repository = widget.jobReferenceRepository;
+    if (repository is OrganizationJobReferenceUpload) {
+      await _references.bindToJob(
+          jobId: jobId, referenceId: reference.id, pendingUpload: true);
+      try {
+        await repository!.saveActive(
+            organizationId: organizationId, jobId: jobId, reference: reference);
+        await _references.bindToJob(
+            jobId: jobId, referenceId: reference.id, pendingUpload: false);
+      } catch (_) {
+        // The locally assigned reference remains usable and awaits the server.
+      }
+      return;
+    }
     if (repository != null) {
       await repository.saveActive(
         organizationId: organizationId,
@@ -2853,6 +2874,12 @@ class _CompareScreenState extends State<CompareScreen> {
             (r) => r.id == protocol.referenceId && identical(r.bytes, refImage))
         .firstOrNull;
     if (!mounted) return;
+    final organizationCheck = protocol.organizationId.isNotEmpty;
+    if (organizationCheck) {
+      protocol = await PersonalProtocolCache.retainOrganization(protocol,
+          reference: refImage, sample: cmpImage, preview: r.diffL3);
+      if (mounted) setState(() => _currentProtocol = protocol);
+    }
     if (!replacingCurrent && widget.checkUsageService != null) {
       await widget.checkUsageService!.recordCompletedCheck(
         checkId: protocol.id,
@@ -2911,7 +2938,7 @@ class _CompareScreenState extends State<CompareScreen> {
                   await retainProtocol(allocated),
                   uploaded: false)
               : null);
-    } else {
+    } else if (!organizationCheck) {
       if (cloudManaged) protocol = await retainProtocol(protocol);
       await CheckHistoryService.saveLast(
           cloudManaged
@@ -2951,9 +2978,67 @@ class _CompareScreenState extends State<CompareScreen> {
     }
   }
 
+  Future<void> _syncOrganizationProtocol(CheckProtocol protocol) async {
+    final repository = widget.protocolCloudRepository;
+    if (repository == null ||
+        protocol.organizationId != widget.organizationAccess.organizationId ||
+        protocol.ownerUserId != widget.historyOwnerId ||
+        !_allows(ProductCapability.cloudSync) ||
+        !_allows(ProductCapability.cloudAssets)) {
+      return;
+    }
+    if (mounted) {
+      setState(() => _cloudSaveState[protocol.id] = 'Ожидает отправки');
+    }
+    try {
+      final saved =
+          await PersonalProtocolCache.syncOrganization(protocol, repository);
+      if (!mounted) return;
+      setState(() {
+        _cloudSaveState[protocol.id] =
+            saved ? 'Сервер организации ✓' : 'Ожидает отправки';
+        if (saved && _currentProtocol?.id == protocol.id) {
+          _currentProtocol = CheckHistoryService.forScope(
+                ownerUserId: widget.historyOwnerId,
+                organizationId: protocol.organizationId,
+              ).where((p) => p.id == protocol.id).firstOrNull ??
+              _currentProtocol;
+        }
+      });
+      if (saved) {
+        _setCompareStatus('Проверка сохранена на сервере организации.');
+      }
+    } catch (error) {
+      debugPrint('Organization protocol pending: $error');
+      if (mounted) {
+        setState(() => _cloudSaveState[protocol.id] = 'Ожидает отправки');
+        _setCompareStatus(
+            'Проверка с исходниками сохранена на устройстве. Ожидает отправки.');
+      }
+    }
+  }
+
+  void _resendOrganizationPending() {
+    final org = widget.organizationAccess.organizationId;
+    if (org == null) return;
+    final pending = CheckHistoryService.forScope(
+            ownerUserId: widget.historyOwnerId, organizationId: org)
+        .where((p) => p.organizationUploadPending);
+    for (final protocol in pending) {
+      _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
+          .catchError((Object _) {})
+          .then((_) => _syncOrganizationProtocol(protocol));
+    }
+    unawaited(_cloudProtocolSyncQueue);
+  }
+
   Future<void> _syncProtocolToCloud(CheckProtocol protocol,
       Uint8List? differenceMap, Uint8List? refImage, Uint8List? cmpImage,
       {SavedReferenceProfile? uploadedReference}) async {
+    if (protocol.organizationId.isNotEmpty) {
+      await _syncOrganizationProtocol(protocol);
+      return;
+    }
     if (mounted) setState(() => _cloudSaveState[protocol.id] = 'На устройстве');
     try {
       final repository = widget.protocolCloudRepository;
@@ -3510,7 +3595,8 @@ class _CompareScreenState extends State<CompareScreen> {
     });
     try {
       SavedReferenceProfile saved;
-      if (usesCloudJobReference) {
+      if (usesCloudJobReference &&
+          repository is! OrganizationJobReferenceUpload) {
         await _assignReferenceToCurrentJob(candidate);
         saved = candidate;
         try {
@@ -6191,8 +6277,7 @@ class _CompareScreenState extends State<CompareScreen> {
           _sampleLedgerCell('AI-анализ', flex: 5, bold: true),
           _sampleLedgerCell('Этап', flex: 3, bold: true),
           _sampleLedgerCell('Статус', flex: 5, bold: true),
-          if (widget.organizationAccess.organizationId == null)
-            _sampleLedgerCell('Хранение', flex: 5, bold: true),
+          _sampleLedgerCell('Хранение', flex: 5, bold: true),
           _sampleLedgerCell('Работа', flex: 4, bold: true),
           _sampleLedgerCell('Заказчик', flex: 4, bold: true),
           _sampleLedgerCell('Проверок', flex: 3, bold: true),
@@ -6306,6 +6391,16 @@ class _CompareScreenState extends State<CompareScreen> {
                       ),
                       if (widget.organizationAccess.organizationId == null)
                         _sampleLedgerCell(_personalCloudStatus(protocol),
+                            flex: 5)
+                      else
+                        _sampleLedgerCell(
+                            protocol == null
+                                ? 'Нет сведений'
+                                : protocol.organizationUploadPending
+                                    ? 'Ожидает отправки'
+                                    : protocol.cloudLocation.isNotEmpty
+                                        ? '${protocol.cloudLocation} ✓'
+                                        : 'Нет сведений',
                             flex: 5),
                       _sampleLedgerCell(
                           attempt?.jobNumber ?? protocol?.jobNumber ?? '',
@@ -6480,7 +6575,9 @@ class _CompareScreenState extends State<CompareScreen> {
           referenceFailed = true;
         }
       }
-      if (reference == null && organizationId == null) {
+      if (reference == null &&
+          entry.protocol != null &&
+          entry.protocol!.ownerUserId == widget.historyOwnerId) {
         reference = await PersonalProtocolCache.reference(entry.protocol!);
       }
       if (reference == null && organizationId == null) {

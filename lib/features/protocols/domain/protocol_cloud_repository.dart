@@ -41,6 +41,10 @@ abstract interface class ProtocolCloudRepository {
   Future<Uint8List?> loadPreview(CloudProtocolRecord record);
 }
 
+abstract interface class OrganizationProtocolUpload {
+  Future<bool> canUploadOrganizationProtocol();
+}
+
 abstract interface class OrganizationProtocolLookup {
   Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
     required String organizationId,

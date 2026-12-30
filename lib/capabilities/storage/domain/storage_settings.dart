@@ -58,12 +58,7 @@ class StorageSettings {
 
   static StorageSettings defaultsFor(StorageSettingsScope scope) {
     return switch (scope.type) {
-      StorageWorkspaceType.organization => const StorageSettings(
-          primaryLocation: AssetStorageLocation.supabaseStorage,
-          syncProtocolMetadata: true,
-          syncPreviews: true,
-          syncOriginals: true,
-        ),
+      StorageWorkspaceType.organization ||
       StorageWorkspaceType.legacy ||
       StorageWorkspaceType.guest ||
       StorageWorkspaceType.personal =>
@@ -82,8 +77,7 @@ class StorageSettings {
         }
         break;
       case StorageWorkspaceType.organization:
-        if (primaryLocation != AssetStorageLocation.supabaseStorage &&
-            primaryLocation != AssetStorageLocation.organizationDrive) {
+        if (primaryLocation != AssetStorageLocation.organizationDrive) {
           return defaultsFor(scope);
         }
         break;

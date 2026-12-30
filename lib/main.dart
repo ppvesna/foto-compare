@@ -479,24 +479,14 @@ class _MainShellState extends State<MainShell> {
             ? entitlements
             : personalEntitlements;
     final currentUser = client.auth.currentUser;
-    CloudStorage? supabaseCloudStorage = currentUser == null
+    final CloudStorage? supabaseCloudStorage = currentUser == null
         ? null
         : SupabaseCloudStorage(
             client,
             ownerUserId: currentUser.id,
           );
-    if (supabaseCloudStorage != null &&
-        effectiveAccess.organizationId != null &&
-        effectiveEntitlements.plan == PlanTier.enterprise) {
-      final service = SupabaseEnterpriseConnectionService(client);
-      final connections = await service.load(effectiveAccess.organizationId!);
-      supabaseCloudStorage = EnterpriseCloudStorage(
-          legacy: supabaseCloudStorage,
-          service: service,
-          organizationId: effectiveAccess.organizationId!,
-          ownStorageEnabled:
-              connections.any((c) => c.kind == 'storage' && c.enabled));
-    }
+    final organizationStorage = _organizationStorageFor(
+        supabaseCloudStorage, effectiveAccess.organizationId);
     final googleDriveCloudStorage = currentUser == null
         ? null
         : GoogleDriveCloudStorage(
@@ -509,14 +499,14 @@ class _MainShellState extends State<MainShell> {
     );
     if (!mounted) return;
     final settingsCloudStorage = effectiveAccess.organizationId != null
-        ? supabaseCloudStorage
+        ? organizationStorage
         : googleDriveCloudStorage;
     final protocolCloudRepository = currentUser == null
         ? null
-        : effectiveAccess.organizationId != null && supabaseCloudStorage != null
+        : effectiveAccess.organizationId != null && organizationStorage != null
             ? SupabaseProtocolCloudRepository(
                 client,
-                storage: supabaseCloudStorage,
+                storage: organizationStorage,
                 ownerUserId: currentUser.id,
                 organizationId: effectiveAccess.organizationId,
               )
@@ -549,7 +539,7 @@ class _MainShellState extends State<MainShell> {
           : SupabaseChatRepository(
               client,
               currentUserId: currentUser.id,
-              storage: supabaseCloudStorage!,
+              storage: organizationStorage ?? supabaseCloudStorage!,
               proGroups: effectiveAccess.organizationId == null &&
                   effectiveEntitlements.plan == PlanTier.pro,
             );
@@ -573,19 +563,9 @@ class _MainShellState extends State<MainShell> {
         ? organizationEntitlements!
         : _personalEntitlements;
     final user = Supabase.instance.client.auth.currentUser;
-    var supabaseStorage = _supabaseCloudStorage;
-    if (workspace == _WorkspaceKind.organization &&
-        entitlements.plan == PlanTier.enterprise &&
-        supabaseStorage != null &&
-        supabaseStorage is! EnterpriseCloudStorage) {
-      supabaseStorage = EnterpriseCloudStorage(
-          legacy: supabaseStorage,
-          service:
-              SupabaseEnterpriseConnectionService(Supabase.instance.client),
-          organizationId: access.organizationId!,
-          ownStorageEnabled: false);
-      _supabaseCloudStorage = supabaseStorage;
-    }
+    final supabaseStorage =
+        _organizationStorageFor(_supabaseCloudStorage, access.organizationId) ??
+            _supabaseCloudStorage;
     final googleDriveStorage = _googleDriveCloudStorage;
     setState(() {
       _selectedWorkspace = workspace;
@@ -622,6 +602,17 @@ class _MainShellState extends State<MainShell> {
     _refreshStorageForWorkspace();
   }
 
+  CloudStorage? _organizationStorageFor(
+      CloudStorage? legacy, String? organizationId) {
+    if (legacy == null || organizationId == null) return null;
+    return EnterpriseCloudStorage(
+      legacy: legacy,
+      service: SupabaseEnterpriseConnectionService(Supabase.instance.client),
+      organizationId: organizationId,
+      ownStorageEnabled: false,
+    );
+  }
+
   StorageSettingsScope _storageScopeFor(
     OrganizationAccess access,
     String? userId,
@@ -644,38 +635,18 @@ class _MainShellState extends State<MainShell> {
     final settings = await StorageSettingsService.load(scope: scope);
     if (!mounted) return;
     final isOrganization = access.organizationId != null;
-    CloudStorage? storage =
-        isOrganization ? _supabaseCloudStorage : _googleDriveCloudStorage;
-    if (isOrganization &&
-        storage != null &&
-        _entitlements.plan == PlanTier.enterprise) {
-      final service =
-          SupabaseEnterpriseConnectionService(Supabase.instance.client);
-      final connections = await service.load(access.organizationId!);
-      if (!mounted ||
-          access.organizationId != _organizationAccess.organizationId) {
-        return;
-      }
-      final legacy =
-          storage is EnterpriseCloudStorage ? storage.legacy : storage;
-      storage = EnterpriseCloudStorage(
-          legacy: legacy,
-          service: service,
-          organizationId: access.organizationId!,
-          ownStorageEnabled:
-              connections.any((c) => c.kind == 'storage' && c.enabled));
-      _supabaseCloudStorage = storage;
-      _chatRepository = SupabaseChatRepository(Supabase.instance.client,
-          currentUserId: user.id, storage: storage);
-    }
+    final storage = isOrganization
+        ? _organizationStorageFor(_supabaseCloudStorage, access.organizationId)
+        : _googleDriveCloudStorage;
     if (!mounted ||
         access.organizationId != _organizationAccess.organizationId) {
       return;
     }
-    if (_supabaseCloudStorage != null) {
+    final chatStorage = isOrganization ? storage : _supabaseCloudStorage;
+    if (chatStorage != null) {
       _chatRepository = SupabaseChatRepository(Supabase.instance.client,
           currentUserId: user.id,
-          storage: _supabaseCloudStorage!,
+          storage: chatStorage,
           proGroups: !isOrganization && _entitlements.plan == PlanTier.pro);
     }
     ProtocolCloudRepository? repository;
@@ -1155,11 +1126,11 @@ class _MainShellState extends State<MainShell> {
             onBackToWorks: _backToWorks,
             protocolCloudRepository: _protocolCloudRepository,
             jobReferenceRepository:
-                organizationId == null || _supabaseCloudStorage == null
+                organizationId == null || _settingsCloudStorage == null
                     ? null
                     : SupabaseJobReferenceRepository(
                         Supabase.instance.client,
-                        storage: _supabaseCloudStorage!,
+                        storage: _settingsCloudStorage!,
                       ),
             checkUsageService: _checkUsageService,
             productionWorkflowService: _workflowService,

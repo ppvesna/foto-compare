@@ -47,6 +47,7 @@ class CheckProtocol {
   final Map<String, dynamic> comparisonParameters;
   final String executorName;
   final bool localSummary;
+  final bool organizationUploadPending;
   final String cloudLocation;
   final int revision;
   // null: older protocol; empty: this calculation produced no map.
@@ -93,6 +94,7 @@ class CheckProtocol {
     this.comparisonParameters = const {},
     this.executorName = '',
     this.localSummary = false,
+    this.organizationUploadPending = false,
     this.cloudLocation = '',
     this.revision = 1,
     this.differenceMapDigest,
@@ -109,6 +111,7 @@ class CheckProtocol {
             json['comparisonParameters'] as Map? ?? const {}),
         executorName: json['executorName'] as String? ?? '',
         localSummary: json['localSummary'] == true,
+        organizationUploadPending: json['organizationUploadPending'] == true,
         cloudLocation: json['cloudLocation'] as String? ?? '',
         createdAt: DateTime.parse(json['createdAt'] as String),
         ownerUserId: json['ownerUserId'] as String? ?? '',
@@ -179,6 +182,10 @@ class CheckProtocol {
       ]) {
         values.remove(key);
       }
+      if (p.organizationId.isNotEmpty) {
+        values.remove('organizationUploadPending');
+        values.remove('cloudLocation');
+      }
       return jsonEncode(values);
     }
 
@@ -218,6 +225,7 @@ class CheckProtocol {
         'comparisonParameters': comparisonParameters,
         'executorName': executorName,
         'localSummary': localSummary,
+        if (organizationUploadPending) 'organizationUploadPending': true,
         'cloudLocation': cloudLocation,
         'createdAt': createdAt.toIso8601String(),
         'ownerUserId': ownerUserId,

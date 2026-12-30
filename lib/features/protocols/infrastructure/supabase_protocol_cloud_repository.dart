@@ -10,6 +10,7 @@ class SupabaseProtocolCloudRepository
     implements
         ProtocolCloudRepository,
         OrganizationProtocolLookup,
+        OrganizationProtocolUpload,
         OrganizationProtocolReference {
   final SupabaseClient client;
   final CloudStorage storage;
@@ -24,12 +25,23 @@ class SupabaseProtocolCloudRepository
   });
 
   @override
+  Future<bool> canUploadOrganizationProtocol() async =>
+      organizationId != null &&
+      (await storage.connection()).state == CloudConnectionState.connected &&
+      storage.location == AssetStorageLocation.organizationDrive;
+
+  @override
   Future<void> saveProtocol(
     CheckProtocol protocol, {
     Uint8List? previewPng,
     Uint8List? referenceImage,
     Uint8List? sampleImage,
   }) async {
+    if (organizationId != null &&
+        (protocol.organizationId != organizationId ||
+            !await canUploadOrganizationProtocol())) {
+      throw StateError('Сервер организации не подключён.');
+    }
     String? previewAssetId;
     String? previewObjectPath;
     final assetScope = _scopeFor(protocol);

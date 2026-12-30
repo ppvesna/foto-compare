@@ -20,20 +20,21 @@ class EnterpriseCloudStorage implements CloudStorage {
   @override
   AssetStorageLocation get location => ownStorageEnabled
       ? AssetStorageLocation.organizationDrive
-      : legacy.location;
+      : AssetStorageLocation.device;
   @override
   Future<CloudConnection> connection() async {
     try {
       final connections = await service.load(organizationId);
-      ownStorageEnabled =
-          connections.any((c) => c.kind == 'storage' && c.enabled);
+      ownStorageEnabled = connections
+          .any((c) => c.kind == 'storage' && c.enabled && c.verified);
       if (!ownStorageEnabled) {
-        return legacy.connection();
+        return CloudConnection.disconnected;
       }
       return const CloudConnection(
           state: CloudConnectionState.connected,
           accountLabel: 'Сервер предприятия');
     } catch (error) {
+      ownStorageEnabled = false;
       return CloudConnection(
           state: CloudConnectionState.error, errorMessage: error.toString());
     }
@@ -45,14 +46,15 @@ class EnterpriseCloudStorage implements CloudStorage {
   Future<void> disconnect() async {} // Managed centrally by the organization.
   @override
   Future<CloudAsset> upload(CloudAssetUpload upload) async {
-    final connections = await service.load(organizationId);
-    ownStorageEnabled =
-        connections.any((c) => c.kind == 'storage' && c.enabled);
-    if (!ownStorageEnabled) {
-      return legacy.upload(upload);
-    }
     if (upload.scope.organizationId != organizationId) {
       throw StateError('Неверная организация файла');
+    }
+    final connections = await service.load(organizationId);
+    ownStorageEnabled =
+        connections.any((c) => c.kind == 'storage' && c.enabled && c.verified);
+    if (!ownStorageEnabled) {
+      throw StateError(
+          'Сервер организации не подключён. Файлы остаются на устройстве.');
     }
     final id = upload.id.startsWith(prefix) ? upload.id : '$prefix${upload.id}';
     final result = await service.request(organizationId, 'storage', 'upload',

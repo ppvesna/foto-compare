@@ -106,7 +106,7 @@ void main() {
         legacy.download('failed', scope: scope), throwsStateError);
   });
   test(
-      'disabled own storage sends new files to existing provider and reads marked archives',
+      'disabled own storage rejects new files but reads both existing providers',
       () async {
     final legacy = MockCloudStorage();
     final service = FakeEnterpriseService();
@@ -115,8 +115,13 @@ void main() {
         service: service,
         organizationId: 'org',
         ownStorageEnabled: false);
-    expect((await storage.upload(upload('new'))).id, 'new');
-    expect(await legacy.download('new', scope: scope), [1, 2]);
+    await legacy.upload(upload('old'));
+    expect(
+        (await storage.connection()).state, CloudConnectionState.disconnected);
+    expect(storage.location, AssetStorageLocation.device);
+    await expectLater(storage.upload(upload('new')), throwsStateError);
+    await expectLater(legacy.download('new', scope: scope), throwsStateError);
+    expect(await storage.download('old', scope: scope), [1, 2]);
     expect(await storage.download('enterprise-v1-old', scope: scope), [7]);
   });
   test(

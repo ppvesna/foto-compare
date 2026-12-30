@@ -931,38 +931,23 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Место хранения изображений'), findsOneWidget);
-    expect(find.text('На этом устройстве'), findsNothing);
-    expect(find.text('Облако Trimatrix'), findsWidgets);
+    expect(find.text('На этом устройстве'), findsOneWidget);
+    expect(find.text('Облако Trimatrix'), findsNothing);
     expect(find.text('Google Drive'), findsNothing);
-    expect(find.text('Сервер организации'), findsNothing); // Enterprise only.
-    expect(find.text('Синхронизация с сервером'), findsNothing);
-
-    await tester.tap(
-      find.byKey(const ValueKey('check-supabase-storage')),
-    );
+    expect(find.text('Сервер организации'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('check-supabase-storage')));
     await tester.pumpAndSettle();
-
-    expect(find.text('Облако доступно'), findsOneWidget);
+    expect(find.text('Облако недоступно'), findsOneWidget);
     await tester.tap(find.text('ОК'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Подключено: mock-account'), findsOneWidget);
 
-    await tester.tap(find.text('Облако Trimatrix').first);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Сохранить').last);
-    await tester.pumpAndSettle();
-
-    expect(
-      find.textContaining('Новые протоколы, эталоны'),
-      findsOneWidget,
-    );
     final settings = await StorageSettingsService.load(
       scope: StorageSettingsScope.organization('organization-1'),
     );
-    expect(settings.primaryLocation, AssetStorageLocation.supabaseStorage);
-    expect(settings.syncProtocolMetadata, isTrue);
-    expect(settings.syncPreviews, isTrue);
-    expect(settings.syncOriginals, isTrue);
+    expect(settings.primaryLocation, AssetStorageLocation.device);
+    expect(settings.syncProtocolMetadata, isFalse);
+    expect(settings.syncPreviews, isFalse);
+    expect(settings.syncOriginals, isFalse);
   });
 
   testWidgets('owner prepares and sends an organization invitation',

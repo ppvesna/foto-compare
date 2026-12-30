@@ -68,13 +68,24 @@ class ReferenceStorage {
     return state.find(state.bindings[jobId.trim()]);
   }
 
+  Future<bool> isJobUploadPending(String jobId) async =>
+      (await _read()).pendingJobs.contains(jobId.trim());
+
   Future<void> bindToJob(
-          {required String jobId, required String referenceId}) =>
+          {required String jobId,
+          required String referenceId,
+          bool? pendingUpload}) =>
       _update((state) {
         if (jobId.trim().isEmpty || referenceId.trim().isEmpty) return false;
-        if (state.bindings[jobId.trim()] == referenceId.trim()) return false;
-        state.bindings[jobId.trim()] = referenceId.trim();
-        return true;
+        final job = jobId.trim();
+        final changed = state.bindings[job] != referenceId.trim();
+        state.bindings[job] = referenceId.trim();
+        final pendingChanged = pendingUpload == true
+            ? state.pendingJobs.add(job)
+            : pendingUpload == false
+                ? state.pendingJobs.remove(job)
+                : false;
+        return changed || pendingChanged;
       });
 
   Future<void> delete(String id) => _update((state) {
@@ -102,11 +113,12 @@ class ReferenceStorage {
 }
 
 class _References {
-  _References(this.items, this.activeId, this.bindings);
+  _References(this.items, this.activeId, this.bindings, this.pendingJobs);
 
   final List<SavedReferenceProfile> items;
   String? activeId;
   final Map<String, String> bindings;
+  final Set<String> pendingJobs;
 
   factory _References.decode(String? raw) {
     final data = jsonDecode(raw ?? '{}') as Map;
@@ -117,6 +129,7 @@ class _References {
       ],
       data['activeId'] as String?,
       Map<String, String>.from(data['bindings'] ?? {}),
+      Set<String>.from(data['pendingJobs'] as List? ?? []),
     );
   }
 
@@ -125,6 +138,7 @@ class _References {
 
   void remove(String id) {
     items.removeWhere((p) => p.id == id);
+    pendingJobs.removeWhere((job) => bindings[job] == id);
     bindings.removeWhere((_, value) => value == id);
     if (activeId == id) activeId = items.firstOrNull?.id;
   }
@@ -133,5 +147,6 @@ class _References {
         'items': items.map((item) => item.toJson()).toList(),
         'activeId': activeId,
         'bindings': bindings,
+        'pendingJobs': pendingJobs.toList(),
       });
 }

@@ -75,6 +75,10 @@ class SupabaseCloudStorage implements CloudStorage {
 
   @override
   Future<CloudAsset> upload(CloudAssetUpload upload) async {
+    if (upload.scope.type != CloudAssetScopeType.personal) {
+      throw StateError(
+          'Новые файлы организации нельзя загружать в Supabase Storage.');
+    }
     _requireCurrentUser();
     final storageKey = objectPath(upload.id, scope: upload.scope);
     await client.storage.from(bucket).uploadBinary(

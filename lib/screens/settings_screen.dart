@@ -489,18 +489,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     final connection = await storage.connection();
-    if (mounted) setState(() => _cloudConnection = connection);
+    if (mounted) {
+      setState(() {
+        _cloudConnection = connection;
+        if (_storageScope.type == StorageWorkspaceType.organization) {
+          final connected =
+              connection.state == CloudConnectionState.connected &&
+                  storage.location == AssetStorageLocation.organizationDrive;
+          if (!connected &&
+              connection.state == CloudConnectionState.connected) {
+            _cloudConnection = CloudConnection.disconnected;
+          }
+          _storageSettings = connected
+              ? const StorageSettings(
+                  primaryLocation: AssetStorageLocation.organizationDrive,
+                  syncProtocolMetadata: true,
+                  syncPreviews: true,
+                  syncOriginals: true,
+                )
+              : StorageSettings.defaults;
+        }
+      });
+    }
   }
 
   Future<void> _checkCloudConnection() async {
     final storage = widget.cloudStorage;
     if (storage == null || _cloudConnectionChecking) return;
     setState(() => _cloudConnectionChecking = true);
-    final connection = await storage.connect();
+    var connection = await storage.connect();
     if (!mounted) return;
+    if (_storageScope.type == StorageWorkspaceType.organization &&
+        storage.location != AssetStorageLocation.organizationDrive) {
+      connection = CloudConnection.disconnected;
+    }
     setState(() {
       _cloudConnection = connection;
       _cloudConnectionChecking = false;
+      if (_storageScope.type == StorageWorkspaceType.organization &&
+          connection.state != CloudConnectionState.connected) {
+        _storageSettings = StorageSettings.defaults;
+      }
       if (connection.state == CloudConnectionState.connected) {
         _storageSettings = _storageSettings.copyWith(
           primaryLocation: storage.location,
@@ -4941,7 +4970,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _infoRow('Источник',
+            _infoRow(
+                'Источник',
                 condition.source == PrintConditionSource.quickCamera &&
                         condition.quickEvidence == null
                     ? 'Ручной профиль'
@@ -5199,15 +5229,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: 'Место хранения изображений',
         child:
             Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          if (isGuest || isPersonal)
+          if (isGuest || isPersonal || isOrganization)
             _storageLocationOption(
               location: AssetStorageLocation.device,
               icon: Icons.computer_outlined,
               title: 'На этом устройстве',
               subtitle: isGuest
                   ? 'Гостевая проверка не отправляет файлы в облако.'
-                  : 'Файлы и история остаются только в этом браузере.',
-              available: true,
+                  : isOrganization
+                      ? 'Проверки с исходниками ожидают подключения сервера организации.'
+                      : 'Файлы и история остаются только в этом браузере.',
+              available: !isOrganization || !cloudConnected,
             ),
           if (isPersonal &&
               !widget.entitlements.allows(ProductCapability.cloudAssets))
@@ -5253,20 +5285,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
           if (isOrganization)
             _storageLocationOption(
-              location: AssetStorageLocation.supabaseStorage,
-              icon: Icons.cloud_outlined,
-              title: 'Облако Trimatrix',
-              subtitle: cloudAllowed
-                  ? '$cloudStatus Эталон, образец, результат и протокол доступны организации.'
-                  : 'Облачный архив не входит в текущий тариф.',
-              available: cloudAllowed &&
-                  cloudConnected &&
-                  cloudStorage?.location !=
-                      AssetStorageLocation.organizationDrive,
-            ),
-          if (isOrganization &&
-              cloudStorage?.location == AssetStorageLocation.organizationDrive)
-            _storageLocationOption(
                 location: AssetStorageLocation.organizationDrive,
                 icon: Icons.dns_outlined,
                 title: 'Сервер организации',
@@ -5286,7 +5304,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _notePanel(
             isGuest
                 ? 'Без входа в аккаунт Trimatrix не загружает изображения и протоколы в сеть.'
-                : 'Файлы сохраняются в вашем хранилище. Группа Pro не получает доступ к личному архиву: в чат вы передаёте только выбранные ссылки.',
+                : isOrganization
+                    ? 'Сначала сохраняем проверку с исходниками на устройстве. При активном подключении отправляем только на сервер организации. Старые файлы остаются доступны.'
+                    : 'Файлы сохраняются в вашем хранилище. Группа Pro не получает доступ к личному архиву: в чат вы передаёте только выбранные ссылки.',
           ),
           if (!isGuest) ...[
             const SizedBox(height: 10),
@@ -5299,7 +5319,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ? 'Проверить подключение'
                         : isPersonal
                             ? 'Подключить Google Drive'
-                            : 'Проверить облако Trimatrix',
+                            : 'Проверить сервер организации',
                 icon: isPersonal
                     ? Icons.add_to_drive_outlined
                     : Icons.cloud_done_outlined,
@@ -5336,7 +5356,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Протокол',
             cloudSelected
                 ? 'локально + приватная облачная копия'
-                : 'последняя проверка хранится локально',
+                : isOrganization
+                    ? 'проверки с исходниками хранятся локально'
+                    : 'последняя проверка хранится локально',
           ),
           _infoRow(
             'Превью и карты',
@@ -5349,7 +5371,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _infoRow('Права доступа', 'план + роль + доступ к работе'),
           if (!isGuest)
             _infoRow(
-              isPersonal ? 'Google Drive' : 'Облако Trimatrix',
+              isPersonal ? 'Google Drive' : 'Сервер предприятия',
               cloudConnected ? 'подключено' : 'не подключено',
             ),
         ]),
@@ -5726,7 +5748,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final cloudSelected = location != AssetStorageLocation.device;
       final provider = location == AssetStorageLocation.googleDrive
           ? 'Google Drive'
-          : 'облаке Trimatrix';
+          : 'Сервер организации';
       xpDlg(
         context,
         'Настройки сохранены',
@@ -5780,7 +5802,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           }
         case 10:
           final resetOcr = OcrService.isAllowed(widget.entitlements);
-          await CompareSettingsService.resetInspectionSettings(resetOcr: resetOcr);
+          await CompareSettingsService.resetInspectionSettings(
+              resetOcr: resetOcr);
           if (mounted) {
             setState(() {
               _compareSettings = _compareSettings.copyWith(
@@ -5789,7 +5812,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 trimatrixEnabled: CompareSettings.defaults.trimatrixEnabled,
                 pdfProofEnabled: CompareSettings.defaults.pdfProofEnabled,
                 barcodeEnabled: CompareSettings.defaults.barcodeEnabled,
-                ocrEnabled: resetOcr ? CompareSettings.defaults.ocrEnabled : null,
+                ocrEnabled:
+                    resetOcr ? CompareSettings.defaults.ocrEnabled : null,
               );
             });
           }
@@ -5823,8 +5847,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
         final protocol = scopedChecks.isEmpty ? null : scopedChecks.first;
         final pendingUpload = protocol != null &&
-            protocol.localSummary &&
-            protocol.cloudLocation.isEmpty;
+            (protocol.organizationUploadPending ||
+                (protocol.localSummary && protocol.cloudLocation.isEmpty));
         return _settingsPanel(
           title: 'История проверок',
           child: protocol == null

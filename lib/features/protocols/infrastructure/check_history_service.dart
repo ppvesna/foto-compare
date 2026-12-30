@@ -207,7 +207,8 @@ class CheckHistoryService {
       if (index < 0) return rows;
       final selected = rows[index];
       // A newer upload can be pending even before the index is updated.
-      if ((selected.localSummary && selected.cloudLocation.isEmpty) ||
+      if (selected.organizationUploadPending ||
+          (selected.localSummary && selected.cloudLocation.isEmpty) ||
           (pendingKey != null && await pending.read(pendingKey) != null)) {
         throw StateError(
             'Проверка ожидает отправки. Сначала завершите отправку.');

@@ -12,3 +12,6 @@ abstract interface class JobReferenceRepository {
     required SavedReferenceProfile reference,
   });
 }
+
+/// Organization references may be assigned locally before server upload.
+abstract interface class OrganizationJobReferenceUpload {}
