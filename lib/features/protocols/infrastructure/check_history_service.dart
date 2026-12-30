@@ -110,25 +110,20 @@ class CheckHistoryService {
       });
 
   static Future<void> _mutate(
-          FutureOr<List<CheckProtocol>> Function(List<CheckProtocol>) change,
-          {String? pendingKey}) =>
-      _serial(() => withHistoryLock(() async {
-            Future<void> apply() async {
-              // Another tab can have committed since this tab last loaded.
-              final current = kIsWeb ? await _readStored() : checks.value;
-              final next = await change(current);
-              await _persist(next);
-              _publish(next);
-            }
-
-            if (pendingKey == null) {
-              await apply();
-            } else {
-              // Keep a concurrent browser retain from writing the payload
-              // between the pending check and the index deletion.
-              await pending.withRetainLock(pendingKey, apply);
-            }
-          }));
+      FutureOr<List<CheckProtocol>> Function(List<CheckProtocol>) change,
+      {String? pendingKey}) {
+    Future<void> apply() => _serial(() => withHistoryLock(() async {
+          final current = kIsWeb ? await _readStored() : checks.value;
+          final next = await change(current);
+          await _persist(next);
+          _publish(next);
+        }));
+    // Archive writes take the per-check lock before the history lock.
+    // Use the same order when checking whether a row can be deleted.
+    return pendingKey == null
+        ? apply()
+        : pending.withRetainLock(pendingKey, apply);
+  }
 
   static List<CheckProtocol> _withLast(
       List<CheckProtocol> rows, CheckProtocol protocol,
@@ -207,7 +202,9 @@ class CheckHistoryService {
       if (index < 0) return rows;
       final selected = rows[index];
       // A newer upload can be pending even before the index is updated.
-      if (selected.organizationUploadPending ||
+      if (selected.archiveUploadPending ||
+          selected.isDraft ||
+          selected.organizationUploadPending ||
           (selected.localSummary && selected.cloudLocation.isEmpty) ||
           (pendingKey != null && await pending.read(pendingKey) != null)) {
         throw StateError(

@@ -420,6 +420,7 @@ class _MainShellState extends State<MainShell> {
   ProductionWorkSummary? _comparisonWork;
   ProductionWorkUnit? _comparisonUnit;
   bool _showComparison = false;
+  Future<bool> Function()? _comparisonExitGuard;
   CheckProtocol? _personalRetry;
   ProductionWorkView? _workRegisterView;
   bool _openCreateWorkOnMount = false;
@@ -673,12 +674,14 @@ class _MainShellState extends State<MainShell> {
   Future<void> _requestWorkspaceChoice() async {
     if (_membershipAccess == null) return;
     if (_showComparison) {
+      if (!await (_comparisonExitGuard?.call() ?? Future.value(true)) ||
+          !mounted) return;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text('Сменить рабочее пространство?'),
           content: const Text(
-            'Несохранённая проверка будет закрыта.',
+            'Текущий экран проверки будет закрыт.',
           ),
           actions: [
             TextButton(
@@ -801,7 +804,11 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  void _onTab(int i) {
+  Future<void> _onTab(int i) async {
+    if ((i == 0 || i == 1) &&
+        _showComparison &&
+        !await (_comparisonExitGuard?.call() ?? Future.value(true))) return;
+    if (!mounted) return;
     if (i == 2 && !_entitlements.allows(ProductCapability.collaboration)) {
       xpDlg(
         context,
@@ -897,6 +904,8 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _signOut() async {
+    if (_showComparison &&
+        !await (_comparisonExitGuard?.call() ?? Future.value(true))) return;
     await Supabase.instance.client.auth.signOut(scope: SignOutScope.local);
   }
 
@@ -1124,6 +1133,7 @@ class _MainShellState extends State<MainShell> {
                     customerConfirmed: _comparisonWork!.customerId != null,
                   ),
             onBackToWorks: _backToWorks,
+            onExitGuardChanged: (guard) => _comparisonExitGuard = guard,
             protocolCloudRepository: _protocolCloudRepository,
             jobReferenceRepository:
                 organizationId == null || _settingsCloudStorage == null
@@ -1293,6 +1303,7 @@ class _MainShellState extends State<MainShell> {
             currentUserId: user?.id ?? '',
             organizationAccess: _organizationAccess,
             workflowService: _workflowService,
+            protocolCloudRepository: _protocolCloudRepository,
             customerDirectoryService: SupabaseCustomerDirectoryService(
               Supabase.instance.client,
             ),

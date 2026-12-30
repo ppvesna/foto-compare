@@ -10,6 +10,7 @@ class StorageSettingsService {
   static const _protocolsKey = 'storage.syncProtocolMetadata';
   static const _previewsKey = 'storage.syncPreviews';
   static const _originalsKey = 'storage.syncOriginals';
+  static const _autoSaveKey = 'storage.autoSave';
 
   static final ValueNotifier<StorageSettings> notifier =
       ValueNotifier<StorageSettings>(StorageSettings.defaults);
@@ -32,6 +33,7 @@ class StorageSettingsService {
           defaults.syncProtocolMetadata,
       syncPreviews:
           prefs.getBool(_key(scope, _previewsKey)) ?? defaults.syncPreviews,
+      autoSave: prefs.getBool(_key(scope, _autoSaveKey)) ?? false,
       syncOriginals:
           prefs.getBool(_key(scope, _originalsKey)) ?? defaults.syncOriginals,
     ).normalizedFor(scope);
@@ -50,6 +52,7 @@ class StorageSettingsService {
     }
     final prefs = await SharedPreferences.getInstance();
     final saved = await Future.wait([
+      prefs.setBool(_key(scope, _autoSaveKey), normalized.autoSave),
       prefs.setString(
         _key(scope, _locationKey),
         normalized.primaryLocation.name,

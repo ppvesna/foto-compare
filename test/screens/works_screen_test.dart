@@ -1,10 +1,67 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+// ignore: depend_on_referenced_packages
+import 'package:file_picker_platform_interface/file_picker_platform_interface.dart';
 import 'package:photo_compare/features/organization/organization.dart';
 import 'package:photo_compare/features/production/production.dart';
+import 'package:photo_compare/features/protocols/protocols.dart';
+import 'package:photo_compare/features/protocols/infrastructure/protocol_bundle.dart';
 import 'package:photo_compare/screens/works_screen.dart';
 
 void main() {
+  testWidgets('organization history opens archive details and downloads ZIP',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final oldPicker = FilePickerPlatform.instance;
+    final picker = _ArchiveFilePicker();
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = oldPicker);
+    final repository = _HistoryArchiveRepository();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: WorksScreen(
+        organizationId: 'org-1',
+        organizationAccess: OrganizationAccess.forRole(
+            organizationId: 'org-1', role: OrganizationRole.employee),
+        workflowService: _FakeWorkflowService(sampleBlocked: true),
+        protocolCloudRepository: repository,
+        onOpenComparison: (_) {},
+        onOpenChat: (_) {},
+      )),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('work-menu-job-500')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Результаты и история'));
+    await tester.pumpAndSettle();
+    expect(repository.opens, 0);
+    await tester.tap(find.text('Открыть протокол').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Не удалось открыть протокол: архив недоступен.'),
+        findsOneWidget);
+    expect(find.text('Скачать ZIP'), findsNothing);
+    repository.offline = false;
+    await tester.tap(find.text('Повторить'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Детали из ZIP', findRichText: true),
+        findsOneWidget);
+    await tester.tap(find.text('Скачать ZIP'));
+    await tester.pumpAndSettle();
+    expect(picker.bytes, repository.zip);
+    expect(picker.name, 'Trimatrix-protocol-2.zip');
+    await tester.tap(find.text('Закрыть').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Открыть протокол').last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Старый протокол', findRichText: true),
+        findsOneWidget);
+    expect(find.text('Скачать ZIP'), findsNothing);
+    expect(repository.saves, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('work register opens status and selected comparison',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1100, 760));
@@ -824,5 +881,78 @@ class _ContinuationWorkflowService extends _FakeWorkflowService {
     batches[index] = _batch(batch.id, batch.number, batch.employeeUserId,
         units: [_unit('unit-new', batch.id, batch.number)]);
     return 'unit-new';
+  }
+}
+
+class _ArchiveFilePicker extends FilePickerPlatform {
+  Uint8List? bytes;
+  String? name;
+  @override
+  Future<Uri?> saveFile({
+    required String fileName,
+    required Uint8List bytes,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    Function(FilePickerStatus)? onFileSaving,
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    this.bytes = bytes;
+    name = fileName;
+    return Uri.file('/tmp/$fileName');
+  }
+}
+
+class _HistoryArchiveRepository extends MockProtocolCloudRepository
+    implements OrganizationProtocolLookup, OrganizationProtocolArchive {
+  bool offline = true;
+  int opens = 0;
+  CheckProtocol _full(String id) => CheckProtocol(
+          id: id,
+          ownerUserId: 'employee-1',
+          organizationId: 'org-1',
+          jobId: 'job-500',
+          createdAt: DateTime.utc(2026, 12, 30),
+          score: 90,
+          verdict: 'OK',
+          refSize: '',
+          cmpSize: '',
+          labId: '',
+          labMatch: null,
+          stages: [
+            CheckProtocolStage(
+                name: 'OCR',
+                status: 'OK',
+                metric: '',
+                comment:
+                    id == 'protocol-2' ? 'Детали из ZIP' : 'Старый протокол')
+          ]);
+  late final zip = ProtocolBundle.full(_full('protocol-2'),
+      reference: Uint8List(1), sample: Uint8List(1), preview: Uint8List(1));
+  @override
+  Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
+    required String organizationId,
+    required Set<String> protocolIds,
+  }) async =>
+      {
+        for (final id in protocolIds)
+          ('employee-1', id): id == 'protocol-2'
+              ? CheckProtocol.fromJson({
+                  ..._full(id).toJson(),
+                  'stages': [],
+                  'archiveAssetId': 'archive-2',
+                  'archiveState': 'saved'
+                })
+              : _full(id),
+      };
+  @override
+  Future<({CheckProtocol protocol, Uint8List? zip})> openOrganizationProtocol(
+      CheckProtocol card) async {
+    opens++;
+    if (card.archiveAssetId.isEmpty) return (protocol: card, zip: null);
+    if (offline) throw StateError('offline');
+    return (protocol: ProtocolBundle.readProtocol(zip), zip: zip);
   }
 }

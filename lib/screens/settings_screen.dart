@@ -107,7 +107,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   int _section = 1;
   String? _cloudShareEmail;
   final _cameraScreenKey = GlobalKey<CameraCalibrationScreenState>();
-  bool _history = true;
   bool _notify = true;
   final String _cameraMode = 'Встроенная камера ноутбука';
   final String _captureResolution = '3840 x 2160';
@@ -500,14 +499,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               connection.state == CloudConnectionState.connected) {
             _cloudConnection = CloudConnection.disconnected;
           }
-          _storageSettings = connected
-              ? const StorageSettings(
-                  primaryLocation: AssetStorageLocation.organizationDrive,
-                  syncProtocolMetadata: true,
-                  syncPreviews: true,
-                  syncOriginals: true,
-                )
-              : StorageSettings.defaults;
+          // Connection availability is independent of the chosen destination.
+          // Preserve the choice when the server is temporarily unreachable.
         }
       });
     }
@@ -526,10 +519,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _cloudConnection = connection;
       _cloudConnectionChecking = false;
-      if (_storageScope.type == StorageWorkspaceType.organization &&
-          connection.state != CloudConnectionState.connected) {
-        _storageSettings = StorageSettings.defaults;
-      }
       if (connection.state == CloudConnectionState.connected) {
         _storageSettings = _storageSettings.copyWith(
           primaryLocation: storage.location,
@@ -540,7 +529,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     });
     if (connection.state == CloudConnectionState.connected) {
-      await StorageSettingsService.save(_storageSettings, scope: _storageScope);
+      await _saveStoragePreferences();
       await widget.onStorageChanged?.call();
       if (!mounted) return;
       if (storage.location == AssetStorageLocation.googleDrive &&
@@ -628,7 +617,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _cloudShareEmail = null;
         _storageSettings = StorageSettings.defaultsFor(_storageScope);
       });
-      await StorageSettingsService.save(_storageSettings, scope: _storageScope);
+      await _saveStoragePreferences();
       await widget.onStorageChanged?.call();
     } catch (_) {
       if (mounted) {
@@ -5237,9 +5226,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               subtitle: isGuest
                   ? 'Гостевая проверка не отправляет файлы в облако.'
                   : isOrganization
-                      ? 'Проверки с исходниками ожидают подключения сервера организации.'
+                      ? 'Архивы остаются на устройстве.'
                       : 'Файлы и история остаются только в этом браузере.',
-              available: !isOrganization || !cloudConnected,
+              available: true,
             ),
           if (isPersonal &&
               !widget.entitlements.allows(ProductCapability.cloudAssets))
@@ -5289,7 +5278,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 icon: Icons.dns_outlined,
                 title: 'Сервер организации',
                 subtitle: 'Подключение управляется организацией. $cloudStatus',
-                available: cloudAllowed && cloudConnected),
+                available: cloudAllowed &&
+                    (cloudConnected ||
+                        _storageSettings.primaryLocation ==
+                            AssetStorageLocation.organizationDrive)),
           if (isOrganization &&
               widget.entitlements.plan == PlanTier.enterprise &&
               widget.enterpriseConnectionService != null &&
@@ -5305,7 +5297,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             isGuest
                 ? 'Без входа в аккаунт Trimatrix не загружает изображения и протоколы в сеть.'
                 : isOrganization
-                    ? 'Сначала сохраняем проверку с исходниками на устройстве. При активном подключении отправляем только на сервер организации. Старые файлы остаются доступны.'
+                    ? 'Архив отправляется только после сохранения и только в выбранное хранилище. Старые файлы остаются доступны.'
                     : 'Файлы сохраняются в вашем хранилище. Группа Pro не получает доступ к личному архиву: в чат вы передаёте только выбранные ссылки.',
           ),
           if (!isGuest) ...[
@@ -5380,11 +5372,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _settingsPanel(
         title: 'Локальные данные и уведомления',
         child: Column(children: [
-          _toggleRow(
-            'Сохранять историю',
-            'последний протокол хранится локально',
-            _history,
-            (v) => setState(() => _history = v),
+          KeyedSubtree(
+            key: const ValueKey('archive-auto-save'),
+            child: _toggleRow(
+                'Автосохранение проверок',
+                isOrganization
+                    ? 'Настройка владельца на этом устройстве'
+                    : 'Сохранять полный архив автоматически после сравнения',
+                _storageSettings.autoSave,
+                (value) => setState(() => _storageSettings =
+                    _storageSettings.copyWith(autoSave: value)),
+                locked: isGuest ||
+                    (isOrganization &&
+                        widget.organizationAccess.role !=
+                            OrganizationRole.owner)),
           ),
           _toggleRow(
             'Уведомления чата',
@@ -5732,16 +5733,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Future<void> _saveStoragePreferences() async {
+    final scope = _storageScope;
+    var settings = _storageSettings;
+    if (scope.type == StorageWorkspaceType.organization &&
+        widget.organizationAccess.role != OrganizationRole.owner) {
+      final stored = await StorageSettingsService.load(scope: scope);
+      settings = settings.copyWith(autoSave: stored.autoSave);
+    }
+    await StorageSettingsService.save(settings, scope: scope);
+  }
+
   Future<void> _saveSettings() async {
     try {
       await CalibrationSettingsService.save(_calibrationSettings);
       await CompareSettingsService.save(_compareSettings);
       await ColorMeasurementSettingsService.save(_colorMeasurementSettings);
       await CameraCaptureSettingsService.save(_cameraCaptureSettings);
-      await StorageSettingsService.save(
-        _storageSettings,
-        scope: _storageScope,
-      );
+      await _saveStoragePreferences();
       await widget.onStorageChanged?.call();
       if (!mounted) return;
       final location = _storageSettings.primaryLocation;
@@ -5818,15 +5827,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             });
           }
         case 11:
-          await StorageSettingsService.reset(scope: scope);
+          if (scope.type == StorageWorkspaceType.organization &&
+              widget.organizationAccess.role != OrganizationRole.owner) {
+            final stored = await StorageSettingsService.load(scope: scope);
+            await StorageSettingsService.save(
+                StorageSettings.defaults.copyWith(autoSave: stored.autoSave),
+                scope: scope);
+          } else {
+            await StorageSettingsService.reset(scope: scope);
+          }
           if (!mounted ||
               _storageScope.preferencePrefix != scope.preferencePrefix) {
             return;
           }
+          final resetStorage = await StorageSettingsService.load(scope: scope);
+          if (!mounted) return;
           setState(() {
-            _history = true;
             _notify = true;
-            _storageSettings = StorageSettings.defaultsFor(scope);
+            _storageSettings = resetStorage;
           });
           await widget.onStorageChanged?.call();
       }
@@ -5847,7 +5865,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
         final protocol = scopedChecks.isEmpty ? null : scopedChecks.first;
         final pendingUpload = protocol != null &&
-            (protocol.organizationUploadPending ||
+            (protocol.archiveUploadPending ||
+                protocol.isDraft ||
+                protocol.organizationUploadPending ||
                 (protocol.localSummary && protocol.cloudLocation.isEmpty));
         return _settingsPanel(
           title: 'История проверок',

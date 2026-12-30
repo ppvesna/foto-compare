@@ -41,12 +41,14 @@ class StorageSettings {
   final bool syncProtocolMetadata;
   final bool syncPreviews;
   final bool syncOriginals;
+  final bool autoSave;
 
   const StorageSettings({
     required this.primaryLocation,
     required this.syncProtocolMetadata,
     required this.syncPreviews,
     required this.syncOriginals,
+    this.autoSave = false,
   });
 
   static const defaults = StorageSettings(
@@ -73,12 +75,12 @@ class StorageSettings {
       case StorageWorkspaceType.personal:
         if (primaryLocation != AssetStorageLocation.device &&
             primaryLocation != AssetStorageLocation.googleDrive) {
-          return defaults;
+          return defaults.copyWith(autoSave: autoSave);
         }
         break;
       case StorageWorkspaceType.organization:
         if (primaryLocation != AssetStorageLocation.organizationDrive) {
-          return defaultsFor(scope);
+          return defaultsFor(scope).copyWith(autoSave: autoSave);
         }
         break;
       case StorageWorkspaceType.legacy:
@@ -92,12 +94,14 @@ class StorageSettings {
     bool? syncProtocolMetadata,
     bool? syncPreviews,
     bool? syncOriginals,
+    bool? autoSave,
   }) {
     return StorageSettings(
       primaryLocation: primaryLocation ?? this.primaryLocation,
       syncProtocolMetadata: syncProtocolMetadata ?? this.syncProtocolMetadata,
       syncPreviews: syncPreviews ?? this.syncPreviews,
       syncOriginals: syncOriginals ?? this.syncOriginals,
+      autoSave: autoSave ?? this.autoSave,
     );
   }
 }

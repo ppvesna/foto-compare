@@ -41,6 +41,10 @@ abstract interface class ProtocolCloudRepository {
   Future<Uint8List?> loadPreview(CloudProtocolRecord record);
 }
 
+abstract interface class OrganizationProtocolCard {
+  Future<void> recordOrganizationCard(CheckProtocol protocol);
+}
+
 abstract interface class OrganizationProtocolUpload {
   Future<bool> canUploadOrganizationProtocol();
 }
@@ -50,6 +54,13 @@ abstract interface class OrganizationProtocolLookup {
     required String organizationId,
     required Set<String> protocolIds,
   });
+}
+
+/// A confirmed archive is read on demand; legacy rows already contain their
+/// protocol data and have no ZIP identifier.
+abstract interface class OrganizationProtocolArchive {
+  Future<({CheckProtocol protocol, Uint8List? zip})> openOrganizationProtocol(
+      CheckProtocol card);
 }
 
 abstract interface class PersonalProtocolArchive {

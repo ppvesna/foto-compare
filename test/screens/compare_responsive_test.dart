@@ -7,6 +7,7 @@ import 'package:photo_compare/features/billing/billing.dart';
 import 'package:photo_compare/features/organization/organization.dart';
 import 'package:photo_compare/features/production/production.dart';
 import 'package:photo_compare/features/protocols/protocols.dart';
+import 'package:photo_compare/features/protocols/infrastructure/protocol_bundle.dart';
 import 'package:photo_compare/features/references/references.dart';
 import 'package:photo_compare/screens/compare_screen.dart';
 import 'package:photo_compare/widgets/pixel_text.dart';
@@ -651,6 +652,49 @@ void main() {
     expect(find.text('10:20 02.11.2026'), findsOneWidget);
     expect(find.text('10:15 02.11.2026'), findsOneWidget);
     expect(find.text('Заблокирован'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('organization ledger loads archived attempts on expansion',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    final repository = _ArchivedSampleRepository();
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: CompareScreen(
+      entitlements: EntitlementSnapshot.forPlan(PlanTier.pro),
+      organizationAccess: OrganizationAccess.forRole(
+          organizationId: 'organization-1', role: OrganizationRole.employee),
+      initialJob: const ProductionJobContext(
+          jobId: 'job-1',
+          jobNumber: 'WORK-001',
+          customerId: 'customer-1',
+          customerName: 'Заказчик',
+          customerConfirmed: true),
+      productionWorkflowService:
+          _NineSampleWorkflowService(recheckedAfterBlock: true),
+      protocolCloudRepository: repository,
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-mode-comparison')));
+    await tester.pumpAndSettle();
+    expect(repository.opened, isEmpty);
+    final sample = find.text('№9');
+    await tester.ensureVisible(sample);
+    await tester.tap(sample);
+    await tester.pumpAndSettle();
+    expect(find.text('ΔE для protocol-9'), findsOneWidget);
+    expect(find.text('Скачать ZIP'), findsOneWidget);
+    expect(repository.opened, ['protocol-9']);
+    final previous = find.textContaining('Попытка №1 ·');
+    await tester.ensureVisible(previous);
+    await tester.tap(previous);
+    await tester.pumpAndSettle();
+    expect(find.text('ΔE для protocol-8'), findsOneWidget);
+    expect(find.text('Скачать ZIP'), findsNWidgets(2));
+    expect(repository.opened, ['protocol-9', 'protocol-8']);
     expect(tester.takeException(), isNull);
   });
 
@@ -1569,4 +1613,44 @@ class _NineSampleWorkflowService implements ProductionWorkflowService {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ArchivedSampleRepository extends _SampleProtocolRepository
+    implements OrganizationProtocolArchive {
+  final opened = <String>[];
+  final _bundles = <String, Uint8List>{};
+  @override
+  Future<Map<(String, String), CheckProtocol>> loadOrganizationProtocols({
+    required String organizationId,
+    required Set<String> protocolIds,
+  }) async {
+    final full = await super.loadOrganizationProtocols(
+        organizationId: organizationId, protocolIds: protocolIds);
+    return full.map((key, protocol) {
+      final scoped = CheckProtocol.fromJson({
+        ...protocol.toJson(),
+        'organizationId': organizationId,
+        'ownerUserId': key.$1,
+        'jobId': 'job-1'
+      });
+      _bundles[protocol.id] = ProtocolBundle.full(scoped,
+          reference: Uint8List(1), sample: Uint8List(1), preview: Uint8List(1));
+      return MapEntry(
+          key,
+          CheckProtocol.fromJson({
+            ...scoped.toJson(),
+            'stages': [],
+            'archiveState': 'saved',
+            'archiveAssetId': 'archive-${protocol.id}'
+          }));
+    });
+  }
+
+  @override
+  Future<({CheckProtocol protocol, Uint8List? zip})> openOrganizationProtocol(
+      CheckProtocol card) async {
+    opened.add(card.id);
+    final zip = _bundles[card.id]!;
+    return (protocol: ProtocolBundle.readProtocol(zip), zip: zip);
+  }
 }

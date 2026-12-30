@@ -35,6 +35,8 @@ import '../services/calibration_settings_service.dart';
 import '../services/lab_fingerprint_service.dart';
 import '../services/ocr_service.dart';
 import '../features/protocols/protocols.dart';
+import '../features/protocols/infrastructure/protocol_bundle.dart';
+import '../features/protocols/presentation/organization_protocol_details.dart';
 import '../services/web_compare_worker_stub.dart'
     if (dart.library.html) '../services/web_compare_worker_web.dart'
     as web_worker;
@@ -257,6 +259,7 @@ class CompareScreen extends StatefulWidget {
   final VoidCallback? onCheckUsageChanged;
   final ProductionJobContext? initialJob;
   final VoidCallback? onBackToWorks;
+  final ValueChanged<Future<bool> Function()?>? onExitGuardChanged;
   final String backTooltip;
   final bool canOpenChat;
   final bool showStoredHistory;
@@ -285,6 +288,7 @@ class CompareScreen extends StatefulWidget {
     this.onCheckUsageChanged,
     this.initialJob,
     this.onBackToWorks,
+    this.onExitGuardChanged,
     this.backTooltip = 'Вернуться к работам',
     this.canOpenChat = true,
     this.showStoredHistory = true,
@@ -737,6 +741,7 @@ class _CompareScreenState extends State<CompareScreen> {
   @override
   void initState() {
     super.initState();
+    widget.onExitGuardChanged?.call(_confirmLeaveDraft);
     _applyInitialJob(widget.initialJob);
     _referenceRestorePending = widget.initialJob != null;
     _initializePersonalReferences();
@@ -758,7 +763,10 @@ class _CompareScreenState extends State<CompareScreen> {
   Future<void> _initializePersonalReferences() async {
     await _loadSavedReference();
     await _loadPersonalCloudProtocols();
-    if (mounted) _resendOrganizationPending();
+    if (mounted) {
+      _resendOrganizationPending();
+      _resendExplicitArchives();
+    }
     final retry = widget.personalRetry;
     if (mounted &&
         retry != null &&
@@ -842,6 +850,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (oldWidget.protocolCloudRepository != widget.protocolCloudRepository) {
       _loadPersonalCloudProtocols();
       _resendOrganizationPending();
+      _resendExplicitArchives();
     }
     if (oldWidget.organizationAccess.organizationId !=
         widget.organizationAccess.organizationId) {
@@ -1880,6 +1889,7 @@ class _CompareScreenState extends State<CompareScreen> {
 
   @override
   void dispose() {
+    widget.onExitGuardChanged?.call(null);
     HardwareKeyboard.instance.removeHandler(_handleCtrlKey);
     CalibrationSettingsService.notifier.removeListener(_onCalibrationSettings);
     CompareSettingsService.notifier.removeListener(_onPdfProofSetting);
@@ -2280,6 +2290,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (widget.inspectionUnit != null) {
       if (!_isInspectionSpecialist || _result != null) return;
     }
+    if (!await _confirmLeaveDraft() || !mounted) return;
     final comparisonSettings = await CompareSettingsService.load();
     if (!mounted || _pdfProofActive || _pdfPicking) return;
     final comparisonPixelStep = comparisonSettings.pixelStepFor(
@@ -2773,11 +2784,8 @@ class _CompareScreenState extends State<CompareScreen> {
     final sampleNumber = replacingCurrent
         ? _activeProtocolSampleNo!
         : repeat?.sampleNo ?? _nextSampleNumberFor(minValue: _sampleNo);
-    final protocolId = replacingCurrent
-        ? _activeProtocolId!
-        : widget.organizationAccess.organizationId == null
-            ? CheckProtocol.newId()
-            : now.millisecondsSinceEpoch.toString();
+    final protocolId =
+        replacingCurrent ? _activeProtocolId! : CheckProtocol.newId();
     final sampleImageId = replacingCurrent
         ? _activeProtocolSampleImageId!
         : '$_currentJobId-sample-$sampleNumber-$protocolId';
@@ -2785,11 +2793,14 @@ class _CompareScreenState extends State<CompareScreen> {
         replacingCurrent ? _inspectionHistoryByProtocol[protocolId] : null;
     var protocol = CheckProtocol(
       id: protocolId,
-      differenceMapDigest: widget.organizationAccess.organizationId != null
-          ? null
-          : r.diffL3 == null
-              ? ''
-              : sha256.convert(r.diffL3!).toString(),
+      archiveState:
+          replacingCurrent && _currentProtocol?.isExplicitlySaved == true
+              ? 'saved'
+              : 'draft',
+      archiveDestination:
+          replacingCurrent ? _currentProtocol?.archiveDestination ?? '' : '',
+      differenceMapDigest:
+          r.diffL3 == null ? '' : sha256.convert(r.diffL3!).toString(),
       revision: replacingCurrent ? (_currentProtocol?.revision ?? 1) + 1 : 1,
       executorName: widget.executorName,
       sampleKey: replacingCurrent
@@ -2869,17 +2880,38 @@ class _CompareScreenState extends State<CompareScreen> {
     }
     final refImage = _refImg;
     final cmpImage = _cmpImg;
-    final uploadedReference = _savedReferences
-        .where(
-            (r) => r.id == protocol.referenceId && identical(r.bytes, refImage))
-        .firstOrNull;
     if (!mounted) return;
-    final organizationCheck = protocol.organizationId.isNotEmpty;
-    if (organizationCheck) {
-      protocol = await PersonalProtocolCache.retainOrganization(protocol,
-          reference: refImage, sample: cmpImage, preview: r.diffL3);
-      if (mounted) setState(() => _currentProtocol = protocol);
+    final settings =
+        await StorageSettingsService.load(scope: widget.storageSettingsScope);
+    Future<CheckProtocol> retainProtocol(CheckProtocol p) =>
+        PersonalProtocolCache.retain(p,
+            reference: refImage,
+            sample: cmpImage,
+            preview: r.diffL3,
+            metadataEdit:
+                aiProtocolId == null ? null : PersonalProtocolMetadataEdit.ai);
+    if (personalRetry) {
+      protocol = await CheckHistoryService.saveRetry(protocol,
+          source: repeat.protocol!,
+          knownHistory: [
+            ..._personalCloudProtocols,
+            ..._personalPendingProtocols
+          ],
+          retainAll: true,
+          prepareIndex: retainProtocol);
+    } else {
+      protocol = await retainProtocol(protocol);
+      await CheckHistoryService.saveLast(protocol, retainAll: true);
     }
+    if (mounted)
+      setState(() {
+        _sampleNo = sampleNumber;
+        _currentProtocol = protocol;
+        _activeProtocolId = protocolId;
+        _activeProtocolCreatedAt = now;
+        _activeProtocolSampleImageId = sampleImageId;
+        _activeProtocolSampleNo = sampleNumber;
+      });
     if (!replacingCurrent && widget.checkUsageService != null) {
       await widget.checkUsageService!.recordCompletedCheck(
         checkId: protocol.id,
@@ -2904,78 +2936,167 @@ class _CompareScreenState extends State<CompareScreen> {
         );
       }
     }
-    if (mounted && !personalRetry) {
-      setState(() {
-        _sampleNo = sampleNumber;
-        _currentProtocol = protocol;
-      });
+    if (!replacingCurrent &&
+        protocol.organizationId.isNotEmpty &&
+        widget.protocolCloudRepository is OrganizationProtocolCard) {
+      try {
+        await (widget.protocolCloudRepository as OrganizationProtocolCard)
+            .recordOrganizationCard(protocol);
+      } catch (error) {
+        // The workflow attempt and local draft have already been recorded.
+        debugPrint('Organization card unavailable: $error');
+      }
     }
-    var cloudManaged = false;
-    if (widget.organizationAccess.organizationId == null) {
-      final settings =
-          await StorageSettingsService.load(scope: widget.storageSettingsScope);
-      cloudManaged =
-          settings.primaryLocation == AssetStorageLocation.googleDrive;
-    }
-    Future<CheckProtocol> retainProtocol(CheckProtocol p) =>
-        PersonalProtocolCache.retain(p,
-            reference: refImage,
-            sample: cmpImage,
-            preview: r.diffL3,
-            metadataEdit:
-                aiProtocolId == null ? null : PersonalProtocolMetadataEdit.ai);
-    final retainAll = widget.protocolCloudRepository is PersonalProtocolArchive;
-    if (personalRetry) {
-      protocol = await CheckHistoryService.saveRetry(protocol,
-          source: repeat.protocol!,
-          knownHistory: [
-            ..._personalCloudProtocols,
-            ..._personalPendingProtocols
-          ],
-          retainAll: retainAll,
-          prepareIndex: cloudManaged
-              ? (allocated) async => PersonalProtocolCache.summary(
-                  await retainProtocol(allocated),
-                  uploaded: false)
-              : null);
-    } else if (!organizationCheck) {
-      if (cloudManaged) protocol = await retainProtocol(protocol);
-      await CheckHistoryService.saveLast(
-          cloudManaged
-              ? PersonalProtocolCache.summary(protocol, uploaded: false)
-              : protocol,
-          retainAll: retainAll);
-    }
-    if (mounted) {
-      setState(() {
-        _sampleNo = sampleNumber;
-        _currentProtocol = protocol;
-        if (cloudManaged) {
-          _personalPendingProtocols = [
-            protocol,
-            ..._personalPendingProtocols.where((p) => p.id != protocol.id)
-          ];
-        }
-      });
-    }
-    _cloudProtocolSyncQueue =
-        _cloudProtocolSyncQueue.catchError((Object _) {}).then(
-              (_) => _syncProtocolToCloud(
-                  protocol, r.diffL3, refImage, cmpImage,
-                  uploadedReference: uploadedReference),
-            );
-    unawaited(_cloudProtocolSyncQueue);
-    if (mounted) {
-      setState(() {
-        _activeProtocolId = protocolId;
-        _activeProtocolCreatedAt = now;
-        _activeProtocolSampleImageId = sampleImageId;
-        _activeProtocolSampleNo = sampleNumber;
-      });
-    }
+    final archived = await PersonalProtocolCache.archiveAfterComparison(
+        protocol,
+        protocol.isExplicitlySaved && protocol.archiveDestination.isNotEmpty
+            ? protocol.archiveDestination
+            : _archiveDestination(settings),
+        autoSave: settings.autoSave);
+    if (archived.isExplicitlySaved) _acceptSavedArchive(archived);
     if (!replacingCurrent && unit != null && workflow != null && mounted) {
       await _loadInspectionHistory();
     }
+  }
+
+  bool _archiveBusy = false;
+  String _archiveDestination(StorageSettings settings) {
+    final org = widget.organizationAccess.organizationId != null;
+    final location = settings.primaryLocation;
+    if (_allows(ProductCapability.cloudSync) &&
+        _allows(ProductCapability.cloudAssets)) {
+      if (org && location == AssetStorageLocation.organizationDrive ||
+          !org && location == AssetStorageLocation.googleDrive)
+        return location.name;
+    }
+    return AssetStorageLocation.device.name;
+  }
+
+  Future<void> _archiveProtocol(
+      CheckProtocol protocol, StorageSettings settings) async {
+    final destination =
+        protocol.isExplicitlySaved && protocol.archiveDestination.isNotEmpty
+            ? protocol.archiveDestination
+            : _archiveDestination(settings);
+    final saved = await PersonalProtocolCache.archive(protocol, destination);
+    _acceptSavedArchive(saved);
+  }
+
+  void _acceptSavedArchive(CheckProtocol saved) {
+    if (mounted && _currentProtocol?.id == saved.id) {
+      setState(() => _currentProtocol = saved);
+    }
+    if (saved.archiveUploadPending) {
+      _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
+          .catchError((Object _) {})
+          .then((_) => _sendExplicitArchive(saved));
+      unawaited(_cloudProtocolSyncQueue);
+    }
+  }
+
+  Future<void> _sendExplicitArchive(CheckProtocol protocol) async {
+    final repo = widget.protocolCloudRepository;
+    if (repo == null ||
+        protocol.ownerUserId != widget.historyOwnerId ||
+        protocol.organizationId !=
+            (widget.organizationAccess.organizationId ?? '') ||
+        !_allows(ProductCapability.cloudAssets) ||
+        !_allows(ProductCapability.cloudSync)) return;
+    try {
+      final result = await PersonalProtocolCache.syncArchive(protocol, repo);
+      if (mounted &&
+          _currentProtocol?.id == result.id &&
+          (_currentProtocol?.revision ?? 0) <= result.revision) {
+        setState(() => _currentProtocol = result);
+      }
+    } catch (error) {
+      debugPrint('Archive upload pending: $error');
+      if (mounted)
+        _setCompareStatus('Архив сохранён на устройстве. Ожидает отправки.');
+    }
+  }
+
+  Future<bool> _saveCurrentArchive() async {
+    if (_archiveBusy) return false;
+    setState(() => _archiveBusy = true);
+    try {
+      await _queueProtocolWrite(() async {
+        final protocol = _currentProtocol;
+        if (protocol == null || protocol.isDiscarded)
+          throw StateError('Нет результата проверки.');
+        final settings = await StorageSettingsService.load(
+            scope: widget.storageSettingsScope);
+        await _archiveProtocol(protocol, settings);
+      });
+      return true;
+    } catch (error) {
+      if (mounted)
+        await xpDlg(context, 'Проверка не сохранена', error.toString());
+      return false;
+    } finally {
+      if (mounted) setState(() => _archiveBusy = false);
+    }
+  }
+
+  Future<void> _downloadCurrentArchive() async {
+    final p = _currentProtocol;
+    if (p == null) return;
+    try {
+      final bytes = await PersonalProtocolCache.localBundle(p);
+      if (bytes == null) throw StateError('Локальный архив не найден.');
+      await FilePicker.saveFile(
+          fileName: 'Trimatrix-${p.id}.zip',
+          bytes: bytes,
+          mimeType: 'application/zip');
+    } catch (error) {
+      if (mounted) await xpDlg(context, 'Архив не открыт', error.toString());
+    }
+  }
+
+  Future<bool> _confirmLeaveDraft() async {
+    if (_archiveBusy ||
+        _comparing ||
+        _exactDeltaEComputing ||
+        _aiLoading ||
+        _productionDecisionBusy) return false;
+    await _protocolWriteQueue.catchError((Object _) {});
+    if (!mounted) return false;
+    final draft = _currentProtocol;
+    if (draft == null || !draft.isDraft) return true;
+    final choice = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+              title: const Text('Сохранить проверку?'),
+              content: const Text('Результат ещё не сохранён в архив.'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Отмена')),
+                TextButton(
+                    onPressed: () => Navigator.pop(context, 'discard'),
+                    child: const Text('Не сохранять')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(context, 'save'),
+                    child: const Text('Сохранить')),
+              ],
+            ));
+    if (choice == 'save') return _saveCurrentArchive();
+    if (choice != 'discard' || !mounted) return false;
+    final discarded = await PersonalProtocolCache.discardDraft(draft);
+    if (mounted) setState(() => _currentProtocol = discarded);
+    return true;
+  }
+
+  void _resendExplicitArchives() {
+    for (final p in CheckHistoryService.forScope(
+            ownerUserId: widget.historyOwnerId,
+            organizationId: widget.organizationAccess.organizationId)
+        .where((p) => p.archiveUploadPending)) {
+      _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
+          .catchError((Object _) {})
+          .then((_) => _sendExplicitArchive(p));
+    }
+    unawaited(_cloudProtocolSyncQueue);
   }
 
   Future<void> _syncOrganizationProtocol(CheckProtocol protocol) async {
@@ -3023,7 +3144,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (org == null) return;
     final pending = CheckHistoryService.forScope(
             ownerUserId: widget.historyOwnerId, organizationId: org)
-        .where((p) => p.organizationUploadPending);
+        .where((p) => p.organizationUploadPending && !p.isExplicitlySaved);
     for (final protocol in pending) {
       _cloudProtocolSyncQueue = _cloudProtocolSyncQueue
           .catchError((Object _) {})
@@ -3228,6 +3349,7 @@ class _CompareScreenState extends State<CompareScreen> {
     bool isRef, {
     bool replacingExisting = false,
   }) async {
+    if (!await _confirmLeaveDraft() || !mounted) return;
     final result = await showModalBottomSheet<String>(
       context: context,
       builder: (_) => Material(
@@ -3301,7 +3423,7 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _startNextSample() async {
-    if (!_canStartNextSample) return;
+    if (!_canStartNextSample || !await _confirmLeaveDraft()) return;
     final wasRepeating = _isRepeatingSample;
     final restoreReference =
         wasRepeating && widget.organizationAccess.organizationId != null;
@@ -3338,7 +3460,8 @@ class _CompareScreenState extends State<CompareScreen> {
     if (mounted && _refImg != null) await _pickImage(false);
   }
 
-  void _finishInspection() {
+  Future<void> _finishInspection() async {
+    if (!await _confirmLeaveDraft()) return;
     final back = widget.onBackToWorks;
     if (back != null) {
       back();
@@ -3348,6 +3471,7 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _showSavedReferencePicker() async {
+    if (!await _confirmLeaveDraft() || !mounted) return;
     final choices = List<SavedReferenceProfile>.of(_savedReferences);
     final cloudReferences = <String>{};
     for (final p in _personalCloudProtocols) {
@@ -4053,7 +4177,7 @@ class _CompareScreenState extends State<CompareScreen> {
                     IconButton(
                       key: const ValueKey('back-to-works'),
                       tooltip: widget.backTooltip,
-                      onPressed: widget.onBackToWorks,
+                      onPressed: _finishInspection,
                       style: _workspaceIconButtonStyle(),
                       icon: const Icon(Icons.arrow_back_rounded, size: 18),
                     ),
@@ -4437,7 +4561,7 @@ class _CompareScreenState extends State<CompareScreen> {
       case 'finish':
         _finishInspection();
       case 'new':
-        _resetComparison();
+        if (await _confirmLeaveDraft()) _resetComparison();
     }
   }
 
@@ -5906,6 +6030,37 @@ class _CompareScreenState extends State<CompareScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (r != null) ...[
+                    if (_currentProtocol != null)
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          if (_currentProtocol!.isExplicitlySaved)
+                            IconButton(
+                                tooltip: 'Скачать проверку (ZIP)',
+                                onPressed: _archiveBusy
+                                    ? null
+                                    : _downloadCurrentArchive,
+                                icon: const Icon(Icons.download_outlined,
+                                    size: 16)),
+                          TextButton.icon(
+                            key: const ValueKey('save-check-archive'),
+                            onPressed: _archiveBusy ||
+                                    _comparing ||
+                                    _exactDeltaEComputing ||
+                                    _currentProtocol!.isDiscarded ||
+                                    (_currentProtocol!.isExplicitlySaved &&
+                                        !_currentProtocol!.archiveUploadPending)
+                                ? null
+                                : _saveCurrentArchive,
+                            icon: const Icon(Icons.save_outlined, size: 16),
+                            label: Text(_currentProtocol!.archiveUploadPending
+                                ? 'Повторить отправку'
+                                : _currentProtocol!.isExplicitlySaved
+                                    ? 'Сохранено'
+                                    : 'Сохранить проверку'),
+                          ),
+                        ]),
+                      ),
                     Expanded(
                       child: _withCanvasStatus(ComparisonSideTools(
                         canvas: _resultMapOverlay(r),
@@ -6014,7 +6169,59 @@ class _CompareScreenState extends State<CompareScreen> {
       CheckHistoryService.forScope(ownerUserId: widget.historyOwnerId)
           .any((p) => p.id == id && p.localSummary && p.cloudLocation.isEmpty);
 
+  Widget _archiveLedgerCell(CheckProtocol? protocol) {
+    final status = _personalCloudStatus(protocol);
+    if (protocol == null ||
+        (!protocol.isDraft && !protocol.archiveUploadPending) ||
+        protocol.ownerUserId != widget.historyOwnerId) {
+      return _sampleLedgerCell(status, flex: 5);
+    }
+    return Expanded(
+        flex: 5,
+        child: InkWell(
+          onTap: _archiveBusy
+              ? null
+              : () async {
+                  try {
+                    if (protocol.isDraft) {
+                      final settings = await StorageSettingsService.load(
+                          scope: widget.storageSettingsScope);
+                      await _archiveProtocol(protocol, settings);
+                    } else {
+                      await _sendExplicitArchive(protocol);
+                    }
+                  } catch (error) {
+                    if (mounted)
+                      await xpDlg(
+                          context, 'Проверка не сохранена', error.toString());
+                  }
+                },
+          child: Tooltip(
+            message:
+                protocol.isDraft ? 'Сохранить проверку' : 'Повторить отправку',
+            child: Text(status,
+                style: const TextStyle(
+                    fontSize: 10, decoration: TextDecoration.underline)),
+          ),
+        ));
+  }
+
   String _personalCloudStatus(CheckProtocol? protocol) {
+    if (protocol?.isDraft == true) return 'Черновик';
+    if (protocol?.isDiscarded == true) return 'Не сохранён';
+    if (protocol?.archiveUploadPending == true) return 'Ожидает отправки';
+    if (protocol?.isExplicitlySaved == true) {
+      return protocol!.cloudLocation.isEmpty
+          ? 'На устройстве ✓'
+          : '${protocol.cloudLocation} ✓';
+    }
+    if (widget.organizationAccess.organizationId != null) {
+      if (protocol == null) return 'Нет сведений';
+      if (protocol.organizationUploadPending) return 'Ожидает отправки';
+      return protocol.cloudLocation.isEmpty
+          ? 'Нет сведений'
+          : '${protocol.cloudLocation} ✓';
+    }
     if (protocol == null) return 'На устройстве';
     final status = _cloudSaveState[protocol.id];
     if (_hasPendingPersonalProtocol(protocol.id)) {
@@ -6073,7 +6280,8 @@ class _CompareScreenState extends State<CompareScreen> {
   ) {
     final localProtocols = _protocolsForCurrentJob(protocols);
     final localById = {
-      for (final protocol in localProtocols) protocol.id: protocol
+      for (final protocol in localProtocols)
+        (protocol.ownerUserId, protocol.id): protocol
     };
     final serverGroups = <String, List<ProductionInspectionHistoryItem>>{};
     for (final item in _serverInspectionHistory) {
@@ -6097,11 +6305,12 @@ class _CompareScreenState extends State<CompareScreen> {
     for (final indexed in chronological.indexed) {
       final attempts = indexed.$2.value;
       final latest = attempts.last;
-      final protocol = localById[latest.protocolId] ??
-          _serverSampleProtocols[(
-            latest.protocolOwnerUserId,
-            latest.protocolId
-          )];
+      final protocol =
+          localById[(latest.protocolOwnerUserId, latest.protocolId)] ??
+              _serverSampleProtocols[(
+                latest.protocolOwnerUserId,
+                latest.protocolId
+              )];
       representedProtocols
           .addAll(attempts.map((attempt) => attempt.protocolId));
       entries.add((
@@ -6389,19 +6598,7 @@ class _CompareScreenState extends State<CompareScreen> {
                           child: _sampleStatusBadge(entry),
                         ),
                       ),
-                      if (widget.organizationAccess.organizationId == null)
-                        _sampleLedgerCell(_personalCloudStatus(protocol),
-                            flex: 5)
-                      else
-                        _sampleLedgerCell(
-                            protocol == null
-                                ? 'Нет сведений'
-                                : protocol.organizationUploadPending
-                                    ? 'Ожидает отправки'
-                                    : protocol.cloudLocation.isNotEmpty
-                                        ? '${protocol.cloudLocation} ✓'
-                                        : 'Нет сведений',
-                            flex: 5),
+                      _archiveLedgerCell(protocol),
                       _sampleLedgerCell(
                           attempt?.jobNumber ?? protocol?.jobNumber ?? '',
                           flex: 4),
@@ -6438,7 +6635,9 @@ class _CompareScreenState extends State<CompareScreen> {
             current: current,
           ),
         if (showProtocol) ...[
-          if (protocol != null && protocol.stages.isNotEmpty)
+          if (_organizationArchiveDetails(protocol) case final details?)
+            details
+          else if (protocol != null && protocol.stages.isNotEmpty)
             _protocolStageTable(protocol.stages)
           else
             const Padding(
@@ -6452,6 +6651,57 @@ class _CompareScreenState extends State<CompareScreen> {
             _previousAttemptTile(previous),
         ],
       ],
+    );
+  }
+
+  Widget? _organizationArchiveDetails(CheckProtocol? protocol) {
+    final organizationId = widget.organizationAccess.organizationId;
+    final repository = widget.protocolCloudRepository;
+    if (protocol == null ||
+        organizationId == null ||
+        protocol.organizationId != organizationId) {
+      return null;
+    }
+    final server = _serverSampleProtocols[(protocol.ownerUserId, protocol.id)];
+    final card = server != null &&
+            server.revision >= protocol.revision &&
+            server.archiveAssetId.isNotEmpty
+        ? server
+        : protocol;
+    final remote = card.archiveAssetId.isNotEmpty &&
+        repository is OrganizationProtocolArchive;
+    final local =
+        card.isExplicitlySaved && card.ownerUserId == widget.historyOwnerId;
+    if (!remote && !local) return null;
+    return Material(
+      color: AppTheme.surface,
+      child: OrganizationProtocolDetails(
+        key: ValueKey((
+          card.organizationId,
+          card.ownerUserId,
+          card.id,
+          card.revision,
+          card.archiveAssetId
+        )),
+        load: () async {
+          if (remote) {
+            return (repository as OrganizationProtocolArchive)
+                .openOrganizationProtocol(card);
+          }
+          final zip = await PersonalProtocolCache.localBundle(card);
+          if (zip == null) return (protocol: card, zip: null);
+          final full = ProtocolBundle.readProtocol(zip);
+          if (full.id != card.id ||
+              full.ownerUserId != card.ownerUserId ||
+              full.organizationId != card.organizationId ||
+              full.jobId != card.jobId ||
+              full.revision != card.revision) {
+            throw StateError('Архив не соответствует карточке проверки.');
+          }
+          return (protocol: full, zip: zip);
+        },
+        summaryBuilder: (full) => _protocolStageTable(full.stages),
+      ),
     );
   }
 
@@ -6472,7 +6722,9 @@ class _CompareScreenState extends State<CompareScreen> {
         title: Text('Попытка №${attempt.attemptNumber} · '
             '${_protocolTime(attempt.attemptedAt)} · ${attempt.score.toStringAsFixed(1)}%'),
         children: [
-          if (protocol != null && protocol.stages.isNotEmpty)
+          if (_organizationArchiveDetails(protocol) case final details?)
+            details
+          else if (protocol != null && protocol.stages.isNotEmpty)
             _protocolStageTable(protocol.stages)
           else
             const Padding(
@@ -6546,7 +6798,7 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Future<void> _prepareSampleRetry(_SampleLedgerEntry entry) async {
-    if (!_canPrepareSampleRetry) return;
+    if (!_canPrepareSampleRetry || !await _confirmLeaveDraft()) return;
     if (entry.attempts.isEmpty && !_canDecidePersonalSample(entry)) return;
     final attempt = entry.attempts.lastOrNull;
     final organizationId = widget.organizationAccess.organizationId;
@@ -6922,6 +7174,26 @@ class _CompareScreenState extends State<CompareScreen> {
             'inspectionDecisionNote': note.trim(),
             'inspectionDecisionAt': at.toIso8601String(),
           });
+          if (original.archiveState.isNotEmpty) {
+            updated = await PersonalProtocolCache.retain(updated,
+                metadataEdit: PersonalProtocolMetadataEdit.decision);
+            await CheckHistoryService.saveLast(updated, retainAll: true);
+            if (mounted && _currentProtocol?.id == updated.id) {
+              setState(() {
+                _currentProtocol = updated;
+                _inspectionDecision = updated.inspectionDecision!;
+                _inspectionDecisionNote = updated.inspectionDecisionNote ?? '';
+                _inspectionDecisionAt = at;
+              });
+            }
+            if (updated.isExplicitlySaved) {
+              await _archiveProtocol(
+                  updated,
+                  await StorageSettingsService.load(
+                      scope: widget.storageSettingsScope));
+            }
+            return;
+          }
           final settings = await StorageSettingsService.load(
               scope: widget.storageSettingsScope);
           if (settings.primaryLocation == AssetStorageLocation.googleDrive) {
@@ -6964,6 +7236,36 @@ class _CompareScreenState extends State<CompareScreen> {
         );
         if (!mounted) return;
         await _loadInspectionHistory();
+        final local = CheckHistoryService.forScope(
+                ownerUserId: widget.historyOwnerId,
+                organizationId: widget.organizationAccess.organizationId)
+            .where((p) =>
+                p.id == attempt.protocolId &&
+                p.archiveState.isNotEmpty &&
+                !p.isDiscarded)
+            .firstOrNull;
+        if (local != null) {
+          await _queueProtocolWrite(() async {
+            final updated = await PersonalProtocolCache.retain(
+                CheckProtocol.fromJson({
+                  ...local.toJson(),
+                  'revision': local.revision + 1,
+                  'inspectionDecision': approve ? 'approved' : 'blocked',
+                  'inspectionDecisionNote': note.trim(),
+                  'inspectionDecisionAt': DateTime.now().toIso8601String(),
+                }),
+                metadataEdit: PersonalProtocolMetadataEdit.decision);
+            await CheckHistoryService.saveLast(updated, retainAll: true);
+            if (mounted && _currentProtocol?.id == updated.id)
+              setState(() => _currentProtocol = updated);
+            if (updated.isExplicitlySaved) {
+              await _archiveProtocol(
+                  updated,
+                  await StorageSettingsService.load(
+                      scope: widget.storageSettingsScope));
+            }
+          });
+        }
       }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

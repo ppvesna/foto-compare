@@ -49,6 +49,18 @@ class CheckProtocol {
   final bool localSummary;
   final bool organizationUploadPending;
   final String cloudLocation;
+  // Empty denotes a legacy record. Drafts never participate in cloud sync.
+  final String archiveState;
+  final String archiveDestination;
+  final String archiveAssetId;
+  bool get isDraft => archiveState == 'draft';
+  bool get isDiscarded => archiveState == 'discarded';
+  bool get isExplicitlySaved => archiveState == 'saved';
+  bool get archiveUploadPending =>
+      isExplicitlySaved &&
+      archiveDestination.isNotEmpty &&
+      archiveDestination != 'device' &&
+      cloudLocation.isEmpty;
   final int revision;
   // null: older protocol; empty: this calculation produced no map.
   final String? differenceMapDigest;
@@ -96,6 +108,9 @@ class CheckProtocol {
     this.localSummary = false,
     this.organizationUploadPending = false,
     this.cloudLocation = '',
+    this.archiveState = '',
+    this.archiveDestination = '',
+    this.archiveAssetId = '',
     this.revision = 1,
     this.differenceMapDigest,
   });
@@ -113,6 +128,9 @@ class CheckProtocol {
         localSummary: json['localSummary'] == true,
         organizationUploadPending: json['organizationUploadPending'] == true,
         cloudLocation: json['cloudLocation'] as String? ?? '',
+        archiveState: json['archiveState'] as String? ?? '',
+        archiveDestination: json['archiveDestination'] as String? ?? '',
+        archiveAssetId: json['archiveAssetId'] as String? ?? '',
         createdAt: DateTime.parse(json['createdAt'] as String),
         ownerUserId: json['ownerUserId'] as String? ?? '',
         organizationId: json['organizationId'] as String? ?? '',
@@ -172,6 +190,10 @@ class CheckProtocol {
       final values = p.toJson();
       for (final key in const [
         'revision',
+        'archiveState',
+        'archiveDestination',
+        'archiveAssetId',
+        'cloudLocation',
         'archived',
         'inspectionDecision',
         'inspectionDecisionNote',
@@ -217,6 +239,10 @@ class CheckProtocol {
   Map<String, dynamic> toJson() => {
         'id': id,
         'revision': revision,
+        if (archiveState.isNotEmpty) 'archiveState': archiveState,
+        if (archiveDestination.isNotEmpty)
+          'archiveDestination': archiveDestination,
+        if (archiveAssetId.isNotEmpty) 'archiveAssetId': archiveAssetId,
         if (differenceMapDigest != null)
           'differenceMapDigest': differenceMapDigest,
         'attemptNumber': attemptNumber,

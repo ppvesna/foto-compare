@@ -42,7 +42,8 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
     });
     final map = {
       for (final p
-          in CheckHistoryService.forScope(ownerUserId: widget.ownerUserId))
+          in CheckHistoryService.forScope(ownerUserId: widget.ownerUserId)
+              .where((p) => !p.isDraft && !p.isDiscarded))
         p.id: p
     };
     final conflicts = <String, int>{};
@@ -50,7 +51,8 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
     final pendingIds = <String>{};
     try {
       for (final p in map.values.toList()) {
-        if (p.localSummary && p.cloudLocation.isEmpty) {
+        if (p.archiveUploadPending ||
+            (p.localSummary && p.cloudLocation.isEmpty)) {
           pendingIds.add(p.id);
           map[p.id] = await PersonalProtocolCache.hydrate(p);
         }
@@ -89,8 +91,9 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
   Future<void> _action(CheckProtocol p, String action) async {
     if (_busy || _conflicts.containsKey(p.id)) return;
     final repository = widget.repository;
-    if (repository is! PersonalProtocolArchive) return;
-    final archive = repository as PersonalProtocolArchive;
+    final archive = repository is PersonalProtocolArchive
+        ? repository as PersonalProtocolArchive
+        : null;
     if (action == 'retry') {
       Navigator.pop(context);
       widget.onRetry(p);
@@ -103,12 +106,16 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
     try {
       switch (action) {
         case 'download':
-          final bytes = await archive.downloadBundle(p);
+          final bytes = await PersonalProtocolCache.localBundle(p) ??
+              (archive == null
+                  ? throw StateError('Архив не найден.')
+                  : await archive.downloadBundle(p));
           await FilePicker.saveFile(
               fileName: 'Trimatrix-${p.id}.zip',
               bytes: bytes,
               mimeType: 'application/zip');
         case 'archive':
+          if (archive == null) return;
           await archive.setArchived(p, !p.archived);
           final local =
               CheckHistoryService.forScope(ownerUserId: widget.ownerUserId)
@@ -119,7 +126,8 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
                 {...local.toJson(), 'archived': !p.archived}));
           }
         case 'resend':
-          await PersonalProtocolCache.resend(p, repository!);
+          if (repository == null) throw StateError('Хранилище не подключено.');
+          await PersonalProtocolCache.resend(p, repository);
       }
       await _load();
     } catch (e) {
@@ -239,8 +247,10 @@ class _PersonalProtocolLibraryState extends State<PersonalProtocolLibrary> {
                                                   'Проверить ещё раз')),
                                           PopupMenuItem(
                                               value: 'download',
-                                              enabled: cloud &&
-                                                  !_pendingIds.contains(p.id),
+                                              enabled: p.isExplicitlySaved ||
+                                                  (cloud &&
+                                                      !_pendingIds
+                                                          .contains(p.id)),
                                               child: const Text(
                                                   'Скачать проверку (ZIP)')),
                                           PopupMenuItem(

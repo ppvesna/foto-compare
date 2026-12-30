@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import '../config/app_theme.dart';
 import '../features/organization/organization.dart';
 import '../features/production/production.dart';
+import '../features/protocols/protocols.dart';
+import '../features/protocols/presentation/organization_protocol_details.dart';
 import '../widgets/workspace_photo_background.dart';
 
 enum _WorkQueueFilter { all, inspection, blocked }
@@ -16,6 +18,7 @@ class WorksScreen extends StatefulWidget {
   final ProductionWorkflowService workflowService;
   final CustomerDirectoryService? customerDirectoryService;
   final ProductionJobService? productionJobService;
+  final ProtocolCloudRepository? protocolCloudRepository;
   final ValueChanged<ProductionComparisonTarget> onOpenComparison;
   final ValueChanged<ProductionChatTarget> onOpenChat;
   final ProductionWorkView initialView;
@@ -31,6 +34,7 @@ class WorksScreen extends StatefulWidget {
     required this.workflowService,
     this.customerDirectoryService,
     this.productionJobService,
+    this.protocolCloudRepository,
     required this.onOpenComparison,
     required this.onOpenChat,
     this.initialView = ProductionWorkView.active,
@@ -1120,7 +1124,7 @@ class _WorksScreenState extends State<WorksScreen> {
       'approved' => Icons.task_alt_rounded,
       _ => Icons.fact_check_rounded,
     };
-    return ListTile(
+    final tile = ListTile(
       key: ValueKey(
         'work-history-sample-${latest.batchNumber}-'
         '${latest.unitNumber}-${latest.inspectionNumber}',
@@ -1141,6 +1145,62 @@ class _WorksScreenState extends State<WorksScreen> {
               decision,
               style: TextStyle(color: color, fontWeight: FontWeight.w800),
             ),
+    );
+    final repository = widget.protocolCloudRepository;
+    if (repository is! OrganizationProtocolLookup ||
+        repository is! OrganizationProtocolArchive) {
+      return tile;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        tile,
+        for (final attempt in attempts.reversed)
+          if (attempt.protocolId.isNotEmpty)
+            TextButton(
+              onPressed: () => _openInspectionProtocol(attempt),
+              child: Text(attempts.length == 1
+                  ? 'Открыть протокол'
+                  : 'Протокол попытки №${attempt.attemptNumber}'),
+            ),
+      ],
+    );
+  }
+
+  Future<void> _openInspectionProtocol(
+      ProductionInspectionHistoryItem attempt) async {
+    final repository = widget.protocolCloudRepository;
+    final organizationId = widget.organizationId;
+    if (organizationId == null ||
+        repository is! OrganizationProtocolLookup ||
+        repository is! OrganizationProtocolArchive) {
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Протокол проверки'),
+        content: SingleChildScrollView(
+          child: OrganizationProtocolDetails(load: () async {
+            final cards = await (repository as OrganizationProtocolLookup)
+                .loadOrganizationProtocols(
+                    organizationId: organizationId,
+                    protocolIds: {attempt.protocolId});
+            final card =
+                cards[(attempt.protocolOwnerUserId, attempt.protocolId)];
+            if (card == null || card.jobId != attempt.jobId) {
+              throw StateError('Карточка проверки недоступна.');
+            }
+            return (repository as OrganizationProtocolArchive)
+                .openOrganizationProtocol(card);
+          }),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Закрыть'))
+        ],
+      ),
     );
   }
 

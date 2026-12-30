@@ -37,3 +37,10 @@ abstract interface class EnterpriseConnectionService {
   Future<Uint8List> download(
       String organizationId, String assetId, CloudAssetScope scope);
 }
+
+/// Optional binary transport for archives. Uses the same scoped upload ticket
+/// as the legacy JSON operation; no credentials or paths originate in the UI.
+abstract interface class EnterpriseArchiveTransfer {
+  Future<Map<String, dynamic>> uploadArchive(String organizationId,
+      String assetId, CloudAssetScope scope, Uint8List bytes);
+}

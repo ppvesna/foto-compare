@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -159,6 +160,52 @@ void main() {
     }));
     expect(await service.download('org', 'file', scope), [9]);
   });
+  test(
+      'ZIP accepts verified binary response and legacy JSON from older connector',
+      () async {
+    final bytes = Uint8List.fromList([80, 75, 3, 4, 5]);
+    final digest = sha256.convert(bytes).toString();
+    var legacy = false;
+    var wrongDigest = false;
+    final platform = SupabaseClient('https://platform.invalid', 'public-anon',
+        httpClient: MockClient((request) async {
+      final args = jsonDecode(request.body) as Map;
+      expect(args['operation'], 'download');
+      expect(args['asset_id'], 'archive.zip');
+      return http.Response(
+          jsonEncode({
+            'endpoint': 'https://connector.invalid',
+            'ticket': 'signed-ticket',
+            'key': 'organizations/org/jobs/job/archive.zip',
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+          request: request);
+    }));
+    addTearDown(platform.dispose);
+    final service = SupabaseEnterpriseConnectionService(platform,
+        transport: MockClient((request) async {
+      expect(request.headers['Accept'], 'application/octet-stream');
+      expect((jsonDecode(request.body) as Map)['key'],
+          'organizations/org/jobs/job/archive.zip');
+      if (legacy) {
+        return http.Response(jsonEncode({'bytes': base64Encode(bytes)}), 200,
+            headers: {'content-type': 'application/json'});
+      }
+      return http.Response.bytes(bytes, 200, headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': bytes.length.toString(),
+        'x-trimatrix-sha256': wrongDigest ? '0' * 64 : digest,
+      });
+    }));
+    expect(await service.download('org', 'archive.zip', scope), bytes);
+    wrongDigest = true;
+    await expectLater(
+        service.download('org', 'archive.zip', scope), throwsStateError);
+    legacy = true;
+    expect(await service.download('org', 'archive.zip', scope), bytes);
+  });
+
   testWidgets('configuration requires save then health check before activation',
       (tester) async {
     final service = FakeEnterpriseService();

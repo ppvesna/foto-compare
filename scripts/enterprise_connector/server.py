@@ -9,12 +9,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 MAX_BODY = 24 * 1024 * 1024
+MAX_ARCHIVE = 256 * 1024 * 1024
+CHUNK = 1024 * 1024
 
 
 class Connector:
@@ -62,6 +65,45 @@ class Connector:
         if not path.resolve().is_relative_to(self.root):
             raise PermissionError('Path leaves storage root')
         return path
+
+    def archive_path(self, ticket, operation, key):
+        payload = self.authorize(ticket, 'storage', operation)
+        if key != payload.get('key'):
+            raise PermissionError('Ticket does not cover this asset')
+        path = self.path(payload['key'])
+        if path.suffix.lower() != '.zip':
+            raise PermissionError('Binary transport is for ZIP archives')
+        return path
+
+    def upload_archive(self, ticket, key, stream, length, expected):
+        path = self.archive_path(ticket, 'upload', key)
+        if not 0 < length <= MAX_ARCHIVE or not re.fullmatch(r'[a-f0-9]{64}', expected or ''):
+            raise ValueError('Invalid archive size or SHA-256')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        digest = hashlib.sha256()
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
+                temporary = target.name
+                remaining = length
+                while remaining:
+                    chunk = stream.read(min(CHUNK, remaining))
+                    if not chunk:
+                        raise ValueError('Incomplete archive')
+                    target.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if not hmac.compare_digest(digest.hexdigest(), expected):
+                    raise ValueError('Archive SHA-256 mismatch')
+                target.flush()
+                os.fsync(target.fileno())
+            # Publish only a complete, verified file. The previous archive
+            # remains intact on interruption or digest mismatch.
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+        return {'key': key, 'size': length, 'sha256': digest.hexdigest()}
 
     def execute(self, kind, operation, ticket, body):
         payload = self.authorize(ticket, kind, operation)
@@ -133,8 +175,36 @@ def make_handler(connector, allowed_origin):
             self.send_response(204)
             self.send_header('Access-Control-Allow-Origin', allowed_origin)
             self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS')
-            self.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+            self.send_header('Access-Control-Allow-Headers',
+                             'Authorization, Content-Type, X-Trimatrix-Key, X-Trimatrix-SHA256')
             self.end_headers()
+
+        def reply_archive(self, ticket, body):
+            path = connector.archive_path(ticket, 'download', body.get('key'))
+            # Open once: a concurrent atomic replacement cannot change the
+            # bytes associated with this file descriptor between hash and send.
+            with path.open('rb') as source:
+                size = os.fstat(source.fileno()).st_size
+                if not 0 < size <= MAX_ARCHIVE:
+                    self.reply(413, {'error': 'Archive exceeds transfer limit'})
+                    return
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: source.read(CHUNK), b''):
+                    digest.update(chunk)
+                source.seek(0)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(size))
+                self.send_header('X-Trimatrix-SHA256', digest.hexdigest())
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Access-Control-Allow-Origin', allowed_origin)
+                self.send_header('Access-Control-Expose-Headers', 'X-Trimatrix-SHA256, Content-Length')
+                self.send_header('Vary', 'Origin, Accept')
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(source, self.wfile, CHUNK)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    self.close_connection = True
 
         def do_POST(self):
             if self.headers.get('Origin') not in (None, allowed_origin):
@@ -142,8 +212,22 @@ def make_handler(connector, allowed_origin):
                 return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
-                if not 0 < length <= MAX_BODY:
+                binary_upload = self.path == '/v1/storage/upload-binary'
+                if not 0 < length <= (MAX_ARCHIVE if binary_upload else MAX_BODY):
                     self.reply(413, {'error': 'Body exceeds limit'})
+                    return
+                header = self.headers.get('Authorization', '')
+                if binary_upload:
+                    if not header.startswith('Bearer '):
+                        raise PermissionError('Ticket required')
+                    if self.headers.get_content_type() != 'application/octet-stream':
+                        self.reply(415, {'error': 'Binary archive required'})
+                        return
+                    self.connection.settimeout(120)
+                    result = connector.upload_archive(header[7:],
+                        self.headers.get('X-Trimatrix-Key'), self.rfile, length,
+                        self.headers.get('X-Trimatrix-SHA256'))
+                    self.reply(200, result)
                     return
                 match = re.fullmatch(r'/v1/(storage|agent)/(health|upload|download|delete|compare)', self.path)
                 if not match:
@@ -153,6 +237,10 @@ def make_handler(connector, allowed_origin):
                 if not header.startswith('Bearer '):
                     raise PermissionError('Ticket required')
                 body = json.loads(self.rfile.read(length))
+                if (match.groups() == ('storage', 'download') and
+                        self.headers.get('Accept') == 'application/octet-stream'):
+                    self.reply_archive(header[7:], body)
+                    return
                 result = connector.execute(*match.groups(), header[7:], body)
                 self.reply(200, result)
             except PermissionError:

@@ -57,14 +57,25 @@ class EnterpriseCloudStorage implements CloudStorage {
           'Сервер организации не подключён. Файлы остаются на устройстве.');
     }
     final id = upload.id.startsWith(prefix) ? upload.id : '$prefix${upload.id}';
-    final result = await service.request(organizationId, 'storage', 'upload',
-        assetId: id,
-        scope: upload.scope,
-        body: {
-          'bytes': base64Encode(upload.bytes),
-          'name': upload.name,
-          'mimeType': upload.mimeType
-        });
+    final isArchive = id.toLowerCase().endsWith('.zip');
+    final Map<String, dynamic> result;
+    if (isArchive) {
+      final transfer = service;
+      if (transfer is! EnterpriseArchiveTransfer) {
+        throw StateError('Коннектор не поддерживает бинарные архивы.');
+      }
+      result = await (transfer as EnterpriseArchiveTransfer)
+          .uploadArchive(organizationId, id, upload.scope, upload.bytes);
+    } else {
+      result = await service.request(organizationId, 'storage', 'upload',
+          assetId: id,
+          scope: upload.scope,
+          body: {
+            'bytes': base64Encode(upload.bytes),
+            'name': upload.name,
+            'mimeType': upload.mimeType
+          });
+    }
     return CloudAsset(
         id: id,
         name: upload.name,
@@ -72,7 +83,7 @@ class EnterpriseCloudStorage implements CloudStorage {
         sizeBytes: upload.bytes.length,
         storageKey: result['key'] as String,
         scope: upload.scope,
-        checksum: upload.checksum);
+        checksum: isArchive ? result['sha256'] as String : upload.checksum);
   }
 
   @override
