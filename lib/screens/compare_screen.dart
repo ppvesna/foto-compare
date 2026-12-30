@@ -41,7 +41,7 @@ import '../services/web_compare_worker_stub.dart'
 import '../config/app_config.dart';
 import '../widgets/crop_frame_screen.dart';
 
-enum _ResultMapMode { deltaE, geometry, overlay }
+enum _ResultMapMode { deltaE, geometry, overlay, barcode, ocr }
 
 enum _InspectionTool { point, loupe }
 
@@ -68,6 +68,177 @@ class _JobSelectionDraft {
     required this.customerName,
     required this.requestedCustomerName,
   });
+}
+
+/// Snapshot of the print-area photos and their aligned comparison images.
+/// The source photos retain their original pixel density after cropping.
+@visibleForTesting
+class CompareImageInputs {
+  final Uint8List sourceReference;
+  final Uint8List sourceSample;
+  final Uint8List reference;
+  final Uint8List sample;
+
+  CompareImageInputs({
+    required this.sourceReference,
+    required this.sourceSample,
+    Uint8List? alignedReference,
+    Uint8List? alignedSample,
+  })  : reference = alignedReference ?? sourceReference,
+        sample = alignedSample ?? sourceSample;
+
+  Future<CheckProtocolStage> checkBarcodes({
+    required bool enabled,
+    required bool allowed,
+    required bool compareValues,
+    Future<CheckProtocolStage> Function(
+      Uint8List reference,
+      Uint8List sample, {
+      required bool enabled,
+      required bool allowed,
+      required bool compareValues,
+    })? check,
+    void Function(bool isReference, List<BarcodeResult> codes)? onScan,
+  }) =>
+      check == null
+          ? BarcodeService.check(sourceReference, sourceSample,
+              enabled: enabled,
+              allowed: allowed,
+              compareValues: compareValues,
+              onScan: onScan)
+          : check(
+              sourceReference,
+              sourceSample,
+              enabled: enabled,
+              allowed: allowed,
+              compareValues: compareValues,
+            );
+
+  Future<CheckProtocolStage> checkOcr({
+    required EntitlementSnapshot entitlements,
+    required bool enabled,
+    Future<OcrResult> Function(Uint8List)? recognizeImage,
+    void Function(bool isReference, OcrResult result)? onScan,
+    void Function(TextDiff diff)? onCompared,
+    void Function(String message)? onDiagnostic,
+    void Function(bool isReference, int percent)? onProgress,
+  }) =>
+      OcrService.check(
+        sourceReference,
+        sourceSample,
+        entitlements: entitlements,
+        enabled: enabled,
+        recognizeImage: recognizeImage,
+        onScan: onScan,
+        onCompared: onCompared,
+        onDiagnostic: onDiagnostic,
+        onProgress: onProgress,
+      );
+}
+
+/// Converts original print-area pixels to normalized aligned-image coordinates.
+@visibleForTesting
+List<Offset> projectRecognitionCorners(
+  List<Offset> corners, {
+  required Size sourceSize,
+  Size? alignedSize,
+  List<double>? homography,
+  double sourceScale = 1,
+}) {
+  if (corners.length < 3 || sourceSize.isEmpty) return [];
+  final target = alignedSize ?? sourceSize;
+  if (target.isEmpty || (homography != null && homography.length != 9)) {
+    return [];
+  }
+  final output = <Offset>[];
+  for (final corner in corners) {
+    var p = corner;
+    if (homography != null) {
+      final x = p.dx * sourceScale, y = p.dy * sourceScale;
+      final h = homography;
+      final w = h[6] * x + h[7] * y + h[8];
+      if (!w.isFinite || w.abs() < 1e-9) return [];
+      p = Offset(
+          (h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w);
+    }
+    final normalized = Offset(p.dx / target.width, p.dy / target.height);
+    if (!normalized.isFinite) return [];
+    output.add(normalized);
+  }
+  return output;
+}
+
+typedef _RecognitionMark = ({List<Offset> corners, Color color, String label});
+
+/// Compact, scrollable tool column over the lower-right of the image canvas.
+@visibleForTesting
+class ComparisonSideTools extends StatelessWidget {
+  final Widget canvas;
+  final List<Widget> Function(double rowHeight, bool compact) tools;
+
+  const ComparisonSideTools({
+    super.key,
+    required this.canvas,
+    required this.tools,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    // The canvas determines its own height on the reference/sample screens.
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = (constraints.maxWidth * .18)
+            .clamp(min(72.0, constraints.maxWidth * .20), 220.0)
+            .toDouble();
+        return Stack(
+          children: [
+            canvas,
+            Positioned(
+              right: 5,
+              bottom: 5,
+              top: 5,
+              width: width,
+              child: LayoutBuilder(
+                builder: (context, panelConstraints) {
+                  final height =
+                      (panelConstraints.maxHeight * .055).clamp(28.0, 35.0);
+                  return Align(
+                    alignment: Alignment.bottomRight,
+                    child: Material(
+                      key: const ValueKey('comparison-side-tools'),
+                      color: const Color(0xD9263438),
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(3),
+                        child: SingleChildScrollView(
+                          primary: false,
+                          child: Semantics(
+                            label: 'Инструменты сравнения',
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                for (final tool in tools(height, width < 120))
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        vertical: 1.5),
+                                    child: tool,
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 class CompareScreen extends StatefulWidget {
@@ -152,6 +323,15 @@ class _CompareScreenState extends State<CompareScreen> {
   AiAnalysis? _aiResult;
   CheckProtocolStage _barcodeStage = BarcodeService.notChecked;
   CheckProtocolStage _ocrStage = OcrService.notChecked;
+  List<BarcodeResult>? _referenceCodes, _sampleCodes;
+  OcrResult? _referenceText, _sampleText;
+  TextDiff? _textDiff;
+  String? _ocrDiagnostic;
+  Size? _recognitionAlignedSize;
+  double _recognitionSampleScale = 1;
+  List<double>? _recognitionHomography;
+  Uint8List? _recognitionAlignedSample;
+
   LabFingerprint? _refLabFingerprint;
   LabFingerprint? _cmpLabFingerprint;
   double? _labFingerprintMatch;
@@ -1038,6 +1218,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _layoutProfile = profile;
       _refAnchorPts = storedAnchors;
       _cmpAligned = null;
+      _recognitionAlignedSample = null;
       _refAligned = null;
       _cmpAnchorPts = null;
       if (resetSample) {
@@ -1097,6 +1278,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _refImgSize = refSize;
       _cmpImgSize = cmpSize;
       _cmpAligned = null;
+      _recognitionAlignedSample = null;
       _cmpAnchorPts = null;
       _result = null;
       _exactDeltaEReady = false;
@@ -1251,6 +1433,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _workspaceView = _WorkspaceView.sample;
       _tempCmpPts = [];
       _cmpAligned = null;
+      _recognitionAlignedSample = null;
       _cmpAnchorPts = null;
       _result = null;
       _pointProbe = null;
@@ -1417,6 +1600,12 @@ class _CompareScreenState extends State<CompareScreen> {
       }
 
       final refSize = await _readImageSize(_refImg!);
+      final sampleSize = _cmpImgSize ?? await _readImageSize(_cmpImg!);
+      final alignedSize =
+          await _readImageSize(resolvedAlignment.refCanonicalBytes ?? _refImg!);
+      final resizedAlignment = resolvedAlignment.refCanonicalBytes != null &&
+          !identical(resolvedAlignment.alignedBytes, _cmpImg);
+      if (!mounted) return;
       final refW = refSize.width;
       final refH = refSize.height;
       final refAnchors = refPts
@@ -1460,6 +1649,14 @@ class _CompareScreenState extends State<CompareScreen> {
         _activeReferenceId = profile.id;
         _cmpAligned = resolvedAlignment.alignedBytes;
         _refAligned = resolvedAlignment.refCanonicalBytes;
+        _cmpImgSize = sampleSize;
+        _refImgSize = refSize;
+        _recognitionAlignedSize = alignedSize;
+        _recognitionAlignedSample = resolvedAlignment.alignedBytes;
+        _recognitionHomography = List.of(resolvedAlignment.homography);
+        _recognitionSampleScale = resizedAlignment
+            ? 1600 / max(sampleSize.width, sampleSize.height)
+            : 1;
         _refAnchorPts = refPts;
         _cmpAnchorPts = cmpPts;
         _calStep = 0;
@@ -1715,6 +1912,7 @@ class _CompareScreenState extends State<CompareScreen> {
     _inspectionDecisionAt = null;
     _barcodeStage = BarcodeService.notChecked;
     _ocrStage = OcrService.notChecked;
+    _clearRecognitionDetails();
     _refLabFingerprint = null;
     _cmpLabFingerprint = null;
     _labFingerprintMatch = null;
@@ -1757,6 +1955,7 @@ class _CompareScreenState extends State<CompareScreen> {
         _activeReferenceId = null;
         _refAligned = null;
         _cmpAligned = null;
+        _recognitionAlignedSample = null;
         _layoutProfile = null;
         _refAnchorPts = null;
         _cmpAnchorPts = null;
@@ -1769,6 +1968,21 @@ class _CompareScreenState extends State<CompareScreen> {
       if (mounted) setState(() => _stacking = false);
     }
   }
+
+  void _clearRecognitionDetails() {
+    _referenceCodes = _sampleCodes = null;
+    _referenceText = _sampleText = null;
+    _textDiff = null;
+    _ocrDiagnostic = null;
+  }
+
+  bool get _canRunAiAnalysis =>
+      !_aiLoading &&
+      !_comparing &&
+      _result != null &&
+      _activeProtocolId != null &&
+      (_refAligned ?? _refImg) != null &&
+      (_cmpAligned ?? _cmpImg) != null;
 
   // ── AI-анализ образца ─────────────────
   Future<void> _runAiAnalysis() async {
@@ -2016,12 +2230,20 @@ class _CompareScreenState extends State<CompareScreen> {
       );
       return;
     }
-    final ref = _refAligned ?? _refImg;
-    final cmp = _cmpAligned ?? _cmpImg;
-    if (ref == null || cmp == null) {
+    final sourceRef = _refImg;
+    final sourceCmp = _cmpImg;
+    if (sourceRef == null || sourceCmp == null) {
       xpDlg(context, 'Ошибка', 'Загрузите оба изображения');
       return;
     }
+    final images = CompareImageInputs(
+      sourceReference: sourceRef,
+      sourceSample: sourceCmp,
+      alignedReference: _refAligned,
+      alignedSample: _cmpAligned,
+    );
+    final ref = images.reference;
+    final cmp = images.sample;
     if (!_canRunAlignedCompare) {
       if (_canCalculateAndCompare) {
         await _runAlignmentFromPoints(runCompareAfter: true);
@@ -2064,6 +2286,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _inspectionDecisionAt = null;
       _barcodeStage = BarcodeService.notChecked;
       _ocrStage = OcrService.notChecked;
+      _clearRecognitionDetails();
       _refLabFingerprint = null;
       _cmpLabFingerprint = null;
       _labFingerprintMatch = null;
@@ -2136,12 +2359,17 @@ class _CompareScreenState extends State<CompareScreen> {
         _startTimedStage('Этап 2/4: проверяю штрихкоды и QR...');
         await _yieldUi();
       }
-      final barcodeStage = await BarcodeService.check(
-        ref,
-        cmp,
+      final barcodeStage = await images.checkBarcodes(
         enabled: comparisonSettings.barcodeEnabled,
         allowed: barcodeAllowed,
         compareValues: comparisonSettings.barcodeValueMatch,
+        onScan: (isReference, codes) {
+          if (isReference) {
+            _referenceCodes = codes;
+          } else {
+            _sampleCodes = codes;
+          }
+        },
       );
       if (!mounted) return;
       setState(() => _barcodeStage = barcodeStage);
@@ -2158,11 +2386,26 @@ class _CompareScreenState extends State<CompareScreen> {
         _startTimedStage('Этап 3/4: проверяю текст OCR...');
         await _yieldUi();
       }
-      final ocrStage = await OcrService.check(
-        ref,
-        cmp,
+      final ocrStage = await images.checkOcr(
         entitlements: widget.entitlements,
         enabled: comparisonSettings.ocrEnabled,
+        onScan: (isReference, result) {
+          if (isReference) {
+            _referenceText = result;
+          } else {
+            _sampleText = result;
+          }
+        },
+        onCompared: (diff) => _textDiff = diff,
+        onDiagnostic: (message) => _ocrDiagnostic = message,
+        onProgress: (isReference, percent) {
+          if (!mounted || !_comparing) return;
+          // Update the existing live status, not the history of completed stages.
+          setState(() {
+            _compareStatus =
+                'Этап 3/4: OCR · ${isReference ? 'эталон' : 'образец'} $percent%';
+          });
+        },
       );
       if (!mounted) return;
       setState(() => _ocrStage = ocrStage);
@@ -2862,6 +3105,7 @@ class _CompareScreenState extends State<CompareScreen> {
             _refAligned = null;
             _refAnchorPts = null;
             _cmpAligned = null;
+            _recognitionAlignedSample = null;
             _cmpAnchorPts = null;
           } else {
             _workspaceView = _WorkspaceView.sample;
@@ -2869,6 +3113,7 @@ class _CompareScreenState extends State<CompareScreen> {
             _cmpImg = cropped.bytes;
             _cmpImgSize = newSize;
             _cmpAligned = null;
+            _recognitionAlignedSample = null;
             _cmpAnchorPts = null;
           }
           _clearComputedResultState();
@@ -2957,6 +3202,7 @@ class _CompareScreenState extends State<CompareScreen> {
           _cmpCropApplied = false;
           _cmpImgSize = sz;
           _cmpAligned = null;
+          _recognitionAlignedSample = null;
           _cmpAnchorPts = null;
           _calStep = 0;
           _tempRefPts = [];
@@ -2982,6 +3228,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _cmpCropApplied = false;
       _cmpImgSize = null;
       _cmpAligned = null;
+      _recognitionAlignedSample = null;
       _cmpAnchorPts = null;
       _calStep = 0;
       _tempRefPts = [];
@@ -3299,6 +3546,7 @@ class _CompareScreenState extends State<CompareScreen> {
           _cmpCropApplied = false;
           _cmpImgSize = null;
           _cmpAligned = null;
+          _recognitionAlignedSample = null;
           _cmpAnchorPts = null;
           _clearComputedResultState();
         }
@@ -3570,7 +3818,10 @@ class _CompareScreenState extends State<CompareScreen> {
             Expanded(child: _hudWorkbench()),
             if (_calStep != 0 ||
                 (_workspaceView == _WorkspaceView.comparison &&
-                    _result == null))
+                    (_result == null ||
+                        (_comparing &&
+                            (_compareStatus?.startsWith('Этап 3/4:') ??
+                                false)))))
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
                 child: _activeParameterStrip(),
@@ -3676,6 +3927,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _cmpImgSize = null;
       _refAligned = null;
       _cmpAligned = null;
+      _recognitionAlignedSample = null;
       _layoutProfile = null;
       _refAnchorPts = null;
       _cmpAnchorPts = null;
@@ -4029,6 +4281,12 @@ class _CompareScreenState extends State<CompareScreen> {
                   value: 'steps',
                   child: Text('Все этапы'),
                 ),
+                PopupMenuItem(
+                  key: const ValueKey('comparison-menu-ai'),
+                  value: 'ai',
+                  enabled: _canRunAiAnalysis,
+                  child: const Text('Запустить проверку AI'),
+                ),
                 if (showShortProtocol)
                   const PopupMenuItem(
                     value: 'shortProtocol',
@@ -4086,6 +4344,8 @@ class _CompareScreenState extends State<CompareScreen> {
         _showInspectorSheet();
       case 'savedReference':
         await _showSavedReferencePicker();
+      case 'ai':
+        await _runAiAnalysis();
       case 'shortProtocol':
         await _showPersonalShortProtocol();
       case 'finish':
@@ -4715,61 +4975,293 @@ class _CompareScreenState extends State<CompareScreen> {
     );
   }
 
-  Widget _resultModeHud() {
+  Widget _photoWithRecognition(Widget canvas) {
+    return _withCanvasStatus(
+      _result == null
+          ? canvas
+          : ComparisonSideTools(
+              canvas: canvas,
+              tools: (height, compact) => [
+                _recognitionMode(
+                    barcode: true, height: height, compact: compact),
+                _recognitionMode(
+                    barcode: false, height: height, compact: compact),
+              ],
+            ),
+    );
+  }
+
+  Widget _sideTool({
+    required Key key,
+    required String label,
+    required String tooltip,
+    required IconData icon,
+    required double height,
+    required bool compact,
+    required VoidCallback onTap,
+    bool selected = false,
+  }) {
+    final color = selected ? const Color(0xFF195F64) : const Color(0xFFD5E2E5);
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: key,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(5),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          height: height,
+          padding: EdgeInsets.symmetric(horizontal: compact ? 3 : 7),
+          decoration: BoxDecoration(
+            color: selected ? const Color(0xFFBEDDE0) : const Color(0xFF394F55),
+            borderRadius: BorderRadius.circular(5),
+          ),
+          child: Row(
+            children: [
+              if (!compact) ...[
+                Icon(icon, size: 15, color: color),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: compact ? 2 : 1,
+                  textAlign: compact ? TextAlign.center : TextAlign.start,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compact ? 10 : 11,
+                    height: 1.1,
+                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                    color: color,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _recognitionMode({
+    required bool barcode,
+    required double height,
+    required bool compact,
+  }) {
+    return _sideTool(
+      key: ValueKey(barcode ? 'result-mode-barcode' : 'result-mode-ocr'),
+      label: barcode ? 'Штрихкоды' : 'OCR',
+      tooltip: barcode ? 'Штрихкоды и QR' : 'Распознавание текста (OCR)',
+      icon: barcode ? Icons.qr_code_2 : Icons.text_fields,
+      height: height,
+      compact: compact,
+      selected: _resultMapMode ==
+          (barcode ? _ResultMapMode.barcode : _ResultMapMode.ocr),
+      onTap: () {
+        final mode = barcode ? _ResultMapMode.barcode : _ResultMapMode.ocr;
+        setState(() {
+          _inspectionTool = null;
+          _pointProbe = null;
+          _areaLoupe = null;
+          _loupeDragStart = null;
+          _loupeDraftRect = null;
+        });
+        unawaited(_selectResultMapMode(
+            _resultMapMode == mode ? _ResultMapMode.overlay : mode));
+      },
+    );
+  }
+
+  bool get _recognitionModeSelected =>
+      _result != null &&
+      _inspectionTool == null &&
+      (_resultMapMode == _ResultMapMode.barcode ||
+          _resultMapMode == _ResultMapMode.ocr);
+
+  Size? get _currentRecognitionAlignedSize =>
+      identical(_recognitionAlignedSample, _cmpAligned) && _cmpAligned != null
+          ? _recognitionAlignedSize
+          : null;
+
+  List<_RecognitionMark> _recognitionMarks({
+    required bool reference,
+    required bool comparison,
+    required bool aligned,
+  }) {
+    if (!_recognitionModeSelected) return [];
+    final source = reference ? _refImgSize : _cmpImgSize;
+    if (source == null || source.isEmpty) return [];
+    final target =
+        !reference && aligned ? _currentRecognitionAlignedSize : null;
+    if (!reference &&
+        aligned &&
+        (target == null || _recognitionHomography == null)) return [];
+    final marks = <_RecognitionMark>[];
+    void add(List<Offset> points, Color color, String label) {
+      final projected = projectRecognitionCorners(points,
+          sourceSize: source,
+          alignedSize: target,
+          homography: target == null ? null : _recognitionHomography,
+          sourceScale: _recognitionSampleScale);
+      if (projected.isNotEmpty) {
+        marks.add((corners: projected, color: color, label: label));
+      }
+    }
+
+    if (_resultMapMode == _ResultMapMode.barcode) {
+      final codes = reference ? _referenceCodes : _sampleCodes;
+      final other = reference ? _sampleCodes : _referenceCodes;
+      final compared = comparison &&
+          (_barcodeStage.status == 'OK' || _barcodeStage.status == 'Внимание');
+      for (final code in codes ?? const <BarcodeResult>[]) {
+        final match =
+            compared && (other?.any((c) => c.value == code.value) ?? false);
+        add(
+            code.corners,
+            !compared
+                ? Colors.blueGrey
+                : match
+                    ? Colors.green
+                    : Colors.red,
+            !compared
+                ? code.displayFormat
+                : match
+                    ? 'Совпадение 100%'
+                    : 'Код отличается');
+      }
+    } else {
+      final result = reference ? _referenceText : _sampleText;
+      if (result == null || result.hasError) return [];
+      final diff = _textDiff;
+      final changed =
+          comparison && _ocrStage.status == 'Внимание' && diff != null;
+      final blocks = comparison
+          ? changed
+              ? OcrService.changedBlocks(
+                  result, reference ? diff.missingIndices : diff.extraIndices)
+              : const <OcrBlock>[]
+          : result.blocks;
+      for (final block in blocks) {
+        final box =
+            Rect.fromLTRB(block.left, block.top, block.right, block.bottom);
+        if (box.isEmpty) continue;
+        add(
+            [box.topLeft, box.topRight, box.bottomRight, box.bottomLeft],
+            changed ? Colors.red : Colors.blueGrey,
+            changed ? 'Текст отличается' : '');
+      }
+    }
+    return marks;
+  }
+
+  Widget _recognitionStatus(
+      {required bool reference, required bool comparison}) {
+    final barcode = _resultMapMode == _ResultMapMode.barcode;
+    final stage = barcode ? _barcodeStage : _ocrStage;
+    final codes = reference ? _referenceCodes : _sampleCodes;
+    final text = reference ? _referenceText : _sampleText;
+    final count = barcode ? codes?.length : text?.blocks.length;
+    final successful = comparison && stage.status == 'OK';
+    final different = comparison && stage.status == 'Внимание';
+    final label = successful
+        ? 'Совпадение 100%'
+        : different
+            ? 'Отличия · ${stage.metric}'
+            : !comparison &&
+                    count != null &&
+                    count > 0 &&
+                    (barcode || text?.hasError != true)
+                ? 'Распознано: $count'
+                : stage.status;
+    final detail =
+        !barcode && _ocrDiagnostic != null ? _ocrDiagnostic! : stage.comment;
+    return Tooltip(
+      message: detail,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: const Color(0xE6263438),
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(
+              color: successful
+                  ? Colors.green
+                  : different
+                      ? Colors.red
+                      : Colors.blueGrey),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Text(
+            !barcode && _ocrDiagnostic != null ? '$label · $detail' : label,
+            key: const ValueKey('recognition-visual-status'),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 11, color: Colors.white),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _recognitionLayer({
+    required bool reference,
+    required bool comparison,
+    required bool aligned,
+    required Size imageSize,
+  }) {
+    return IgnorePointer(
+      child: CustomPaint(
+        painter: _RecognitionMarksPainter(
+          marks: _recognitionMarks(
+              reference: reference, comparison: comparison, aligned: aligned),
+          imageSize: imageSize,
+        ),
+      ),
+    );
+  }
+
+  void _showAiDetails() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .65,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _sheetHeader('AI-анализ', () => Navigator.pop(context)),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: _aiInspectorSection(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _resultModeTools(double height, bool compact) {
     Widget mode(
       _ResultMapMode value,
       String label,
       String tooltip,
       IconData icon,
     ) {
-      final selected =
-          _inspectionTool != _InspectionTool.point && _resultMapMode == value;
-      return Expanded(
-        child: Tooltip(
-          message: tooltip,
-          child: InkWell(
-            key: ValueKey('result-mode-${value.name}'),
-            onTap: () => _selectResultMapMode(value),
-            borderRadius: BorderRadius.circular(8),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 140),
-              height: 36,
-              margin: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 2),
-              padding: const EdgeInsets.symmetric(horizontal: 5),
-              decoration: BoxDecoration(
-                color: selected ? const Color(0xFFBEDDE0) : Colors.transparent,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    icon,
-                    size: 17,
-                    color: selected
-                        ? const Color(0xFF1F747A)
-                        : const Color(0xFF6B7C83),
-                  ),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      label,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight:
-                            selected ? FontWeight.w800 : FontWeight.w600,
-                        color: selected
-                            ? const Color(0xFF195F64)
-                            : AppTheme.graphiteSoft,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
+      return _sideTool(
+        key: ValueKey('result-mode-${value.name}'),
+        label: label,
+        tooltip: tooltip,
+        icon: icon,
+        height: height,
+        compact: compact,
+        selected:
+            _inspectionTool != _InspectionTool.point && _resultMapMode == value,
+        onTap: () => _selectResultMapMode(value),
       );
     }
 
@@ -4780,179 +5272,68 @@ class _CompareScreenState extends State<CompareScreen> {
               _areaLoupe != null ||
               (scale - 100).abs() > 1
           : _inspectionTool == _InspectionTool.point;
-      return Expanded(
-        child: Tooltip(
-          message: loupe
-              ? (selected ? 'Сбросить увеличение' : 'Увеличить область')
-              : 'Контроль точки',
-          child: InkWell(
-            key: ValueKey(loupe ? 'result-loupe-control' : 'result-mode-point'),
-            onTap: loupe
-                ? _toggleAreaLoupeControl
-                : () => _toggleInspectionTool(_InspectionTool.point),
-            borderRadius: BorderRadius.circular(8),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 140),
-              height: 36,
-              margin: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 2),
-              padding: const EdgeInsets.symmetric(horizontal: 5),
-              decoration: BoxDecoration(
-                color: selected ? const Color(0xFFBEDDE0) : Colors.transparent,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    loupe ? Icons.search_rounded : Icons.gps_fixed,
-                    size: 17,
-                    color: selected
-                        ? const Color(0xFF1F747A)
-                        : const Color(0xFF6B7C83),
-                  ),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      loupe ? 'Лупа $scale%' : 'Контроль точки',
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight:
-                            selected ? FontWeight.w800 : FontWeight.w600,
-                        color: selected
-                            ? const Color(0xFF195F64)
-                            : AppTheme.graphiteSoft,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
+      return _sideTool(
+        key: ValueKey(loupe ? 'result-loupe-control' : 'result-mode-point'),
+        label: loupe ? 'Лупа $scale%' : 'Контроль точки',
+        tooltip: loupe
+            ? (selected ? 'Сбросить увеличение' : 'Увеличить область')
+            : 'Контроль точки',
+        icon: loupe ? Icons.search_rounded : Icons.gps_fixed,
+        height: height,
+        compact: compact,
+        selected: selected,
+        onTap: loupe
+            ? _toggleAreaLoupeControl
+            : () => _toggleInspectionTool(_InspectionTool.point),
       );
     }
 
-    Widget aiMode() {
-      final enabled = !_aiLoading &&
-          !_comparing &&
-          _activeProtocolId != null &&
-          (_refAligned ?? _refImg) != null &&
-          (_cmpAligned ?? _cmpImg) != null;
-      final color = _aiLoading
-          ? const Color(0xFF195F64)
-          : enabled
-              ? AppTheme.graphiteSoft
-              : const Color(0xFF9AA8AD);
-      return Expanded(
-        child: Tooltip(
-          message: _aiLoading
-              ? 'AI анализирует изображения'
-              : _aiResult == null
-                  ? 'Запустить AI-анализ'
-                  : 'Повторить AI-анализ',
-          child: InkWell(
-            key: const ValueKey('result-mode-ai'),
-            onTap: enabled ? _runAiAnalysis : null,
-            borderRadius: BorderRadius.circular(8),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 140),
-              height: 36,
-              margin: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 2),
-              padding: const EdgeInsets.symmetric(horizontal: 5),
-              decoration: BoxDecoration(
-                color:
-                    _aiLoading ? const Color(0xFFBEDDE0) : Colors.transparent,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  if (_aiLoading)
-                    SizedBox(
-                      width: 17,
-                      height: 17,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: color,
-                      ),
-                    )
-                  else
-                    Icon(Icons.auto_awesome_outlined, size: 17, color: color),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      _aiLoading ? 'AI · проверка…' : 'AI-анализ',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight:
-                            _aiLoading ? FontWeight.w800 : FontWeight.w600,
-                        color: color,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Semantics(
-      label: 'Режим изображения',
-      child: DecoratedBox(
-        decoration: const BoxDecoration(
-          color: AppTheme.workspaceChrome,
-          border: Border(
-            top: BorderSide(color: AppTheme.workspaceChromeLine),
-          ),
-        ),
-        child: SizedBox(
-          height: 40,
-          child: Row(
-            children: [
-              mode(
-                _ResultMapMode.deltaE,
-                _result?.isTrimatrix == true
-                    ? 'Триматрикс'
-                    : _exactDeltaEComputing
-                        ? 'ΔE · расчёт'
-                        : _exactDeltaEReady
-                            ? 'ΔE · точно'
-                            : _allows(ProductCapability.exactDeltaE)
-                                ? 'ΔE цвет'
-                                : 'ΔE · оценка',
-                _result?.isTrimatrix == true
-                    ? 'Карта зон Триматрикс'
-                    : 'Цветовая карта Delta E',
-                Icons.palette_outlined,
-              ),
-              mode(
-                _ResultMapMode.geometry,
-                'Геометрия ЧБ',
-                'Геометрия чёрно-белого изображения',
-                Icons.contrast,
-              ),
-              mode(
-                _ResultMapMode.overlay,
-                'Наложение',
-                'Наложение эталона и образца',
-                Icons.layers_outlined,
-              ),
-              inspectionMode(),
-              AnimatedBuilder(
-                animation: _resultCmpCtrl,
-                builder: (context, _) => inspectionMode(loupe: true),
-              ),
-              aiMode(),
-            ],
-          ),
-        ),
+    return [
+      mode(
+        _ResultMapMode.deltaE,
+        _result?.isTrimatrix == true
+            ? 'Триматрикс'
+            : _exactDeltaEComputing
+                ? 'ΔE · расчёт'
+                : _exactDeltaEReady
+                    ? 'ΔE · точно'
+                    : _allows(ProductCapability.exactDeltaE)
+                        ? 'ΔE цвет'
+                        : 'ΔE · оценка',
+        _result?.isTrimatrix == true
+            ? 'Карта зон Триматрикс'
+            : 'Цветовая карта Delta E',
+        Icons.palette_outlined,
       ),
-    );
+      mode(
+        _ResultMapMode.geometry,
+        'Геометрия ЧБ',
+        'Геометрия чёрно-белого изображения',
+        Icons.contrast,
+      ),
+      mode(
+        _ResultMapMode.overlay,
+        'Наложение',
+        'Наложение эталона и образца',
+        Icons.layers_outlined,
+      ),
+      inspectionMode(),
+      AnimatedBuilder(
+        animation: _resultCmpCtrl,
+        builder: (context, _) => inspectionMode(loupe: true),
+      ),
+      _recognitionMode(barcode: true, height: height, compact: compact),
+      _recognitionMode(barcode: false, height: height, compact: compact),
+      _sideTool(
+        key: const ValueKey('result-mode-ai'),
+        label: _aiLoading ? 'AI · проверка…' : 'AI-анализ',
+        tooltip: 'Просмотр AI-анализа',
+        icon: Icons.auto_awesome_outlined,
+        height: height,
+        compact: compact,
+        onTap: _showAiDetails,
+      ),
+    ];
   }
 
   void _toggleAreaLoupeControl() {
@@ -5209,8 +5590,8 @@ class _CompareScreenState extends State<CompareScreen> {
   Widget _workspaceBody() {
     if (_calStep != 0) return _calibrationWorkbench();
     return switch (_workspaceView) {
-      _WorkspaceView.reference => _withCanvasStatus(_referenceWorkspace()),
-      _WorkspaceView.sample => _withCanvasStatus(_sampleWorkspace()),
+      _WorkspaceView.reference => _photoWithRecognition(_referenceWorkspace()),
+      _WorkspaceView.sample => _photoWithRecognition(_sampleWorkspace()),
       _WorkspaceView.comparison => _comparisonStage(),
     };
   }
@@ -5229,16 +5610,22 @@ class _CompareScreenState extends State<CompareScreen> {
                 alignment: Alignment.topLeft,
                 child: SingleChildScrollView(
                   primary: false,
-                  child: _activeStatusHud(maxWidth: constraints.maxWidth),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _activeStatusHud(maxWidth: constraints.maxWidth),
+                      if (_calStep == 0 && _result != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 5),
+                          child: _currentSampleStatusHud(
+                              maxWidth: constraints.maxWidth),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ),
-            if (_calStep == 0 && _result != null)
-              Positioned(
-                top: 0,
-                right: 60,
-                child: _currentSampleStatusHud(maxWidth: constraints.maxWidth),
-              ),
           ],
         ),
       ),
@@ -5329,8 +5716,40 @@ class _CompareScreenState extends State<CompareScreen> {
                             maxScale: 10.0,
                             panEnabled: _ctrlHeld,
                             scaleEnabled: _ctrlHeld,
-                            child: SizedBox.expand(
-                              child: _uiImage(bytes, fit: BoxFit.contain),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                _uiImage(bytes, fit: BoxFit.contain),
+                                if (_recognitionModeSelected)
+                                  _recognitionLayer(
+                                    reference: _workspaceView ==
+                                        _WorkspaceView.reference,
+                                    comparison: false,
+                                    aligned: _workspaceView ==
+                                            _WorkspaceView.sample &&
+                                        _cmpAligned != null,
+                                    imageSize: _workspaceView ==
+                                            _WorkspaceView.reference
+                                        ? _refImgSize ?? Size.zero
+                                        : (_cmpAligned != null
+                                                ? _currentRecognitionAlignedSize
+                                                : _cmpImgSize) ??
+                                            Size.zero,
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (_recognitionModeSelected)
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 250),
+                            child: _recognitionStatus(
+                              reference:
+                                  _workspaceView == _WorkspaceView.reference,
+                              comparison: false,
                             ),
                           ),
                         ),
@@ -5383,7 +5802,7 @@ class _CompareScreenState extends State<CompareScreen> {
             r != null || (visibleEntries.isNotEmpty && !_comparing);
         final ledgerHeight =
             showLedger ? _sampleLedgerHeight(visibleEntries.length) : 0.0;
-        final chromeHeight = r == null ? 0.0 : 70.0;
+        final chromeHeight = r == null ? 0.0 : 34.0;
         final naturalHeight = availableWidth * 9 / 16 + chromeHeight;
         final stageHeight = max(viewportHeight - ledgerHeight, naturalHeight);
 
@@ -5401,7 +5820,12 @@ class _CompareScreenState extends State<CompareScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (r != null) ...[
-                    Expanded(child: _resultMapOverlay(r)),
+                    Expanded(
+                      child: _withCanvasStatus(ComparisonSideTools(
+                        canvas: _resultMapOverlay(r),
+                        tools: _resultModeTools,
+                      )),
+                    ),
                     Container(
                       height: 34,
                       padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -5435,7 +5859,8 @@ class _CompareScreenState extends State<CompareScreen> {
                           ),
                           Text(
                             _inspectionTool == _InspectionTool.point ||
-                                    _resultMapMode == _ResultMapMode.overlay
+                                    (_resultMapMode == _ResultMapMode.overlay ||
+                                        _recognitionModeSelected)
                                 ? 'Образец'
                                 : 'Образец + карта',
                             style: const TextStyle(fontSize: 9),
@@ -5443,7 +5868,6 @@ class _CompareScreenState extends State<CompareScreen> {
                         ],
                       ),
                     ),
-                    _resultModeHud(),
                   ] else if (_comparing)
                     const Expanded(
                       child: Center(
@@ -5489,7 +5913,7 @@ class _CompareScreenState extends State<CompareScreen> {
           ),
         );
 
-        final canvas = _withCanvasStatus(stage);
+        final canvas = r == null ? _withCanvasStatus(stage) : stage;
         if (!showLedger) return canvas;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5863,6 +6287,7 @@ class _CompareScreenState extends State<CompareScreen> {
                         verdict: report?.verdict ?? protocol?.aiVerdict ?? '',
                         hasReport: hasAi,
                         busy: aiBusy,
+                        canExpand: current && _result != null,
                         expanded: showAi,
                         onTap: () {
                           setState(() {
@@ -5915,6 +6340,7 @@ class _CompareScreenState extends State<CompareScreen> {
             report,
             hasReport: hasAi,
             busy: aiBusy,
+            current: current,
           ),
         if (showProtocol) ...[
           if (protocol != null && protocol.stages.isNotEmpty)
@@ -6108,6 +6534,7 @@ class _CompareScreenState extends State<CompareScreen> {
       _cmpImgSize = null;
       _cmpCropApplied = false;
       _cmpAligned = null;
+      _recognitionAlignedSample = null;
       _cmpAnchorPts = null;
       _calStep = 0;
       _tempRefPts = [];
@@ -6132,10 +6559,11 @@ class _CompareScreenState extends State<CompareScreen> {
     required String verdict,
     required bool hasReport,
     required bool busy,
+    required bool canExpand,
     required bool expanded,
     required VoidCallback onTap,
   }) {
-    if (!hasReport && !busy) {
+    if (!hasReport && !busy && !canExpand) {
       return _sampleLedgerCell(
         entry.protocol == null ? '—' : 'не выполнялся',
         flex: 5,
@@ -6153,10 +6581,12 @@ class _CompareScreenState extends State<CompareScreen> {
         child: Tooltip(
           message: hasReport
               ? 'AI-отчёт · образец №${entry.sampleNo}'
-              : 'AI анализирует изображения',
+              : busy
+                  ? 'AI анализирует изображения'
+                  : 'Открыть AI-проверку',
           child: InkWell(
             key: ValueKey('sample-ai-${entry.key}'),
-            onTap: hasReport && !busy ? onTap : null,
+            onTap: (hasReport || canExpand || busy) ? onTap : null,
             child: Padding(
               padding: const EdgeInsets.only(right: 6),
               child: Row(
@@ -6192,6 +6622,7 @@ class _CompareScreenState extends State<CompareScreen> {
     AiAnalysis? report, {
     required bool hasReport,
     required bool busy,
+    required bool current,
   }) {
     return Container(
       key: const ValueKey('sample-ai-report'),
@@ -6213,6 +6644,12 @@ class _CompareScreenState extends State<CompareScreen> {
             Text(hasReport
                 ? 'Для этой проверки сохранилась только оценка AI.'
                 : 'Отчёт ещё не получен.'),
+          if (current && !busy)
+            TextButton(
+              key: const ValueKey('sample-ai-run'),
+              onPressed: _canRunAiAnalysis ? _runAiAnalysis : null,
+              child: const Text('Запустить проверку AI'),
+            ),
         ],
       ),
     );
@@ -6598,13 +7035,37 @@ class _CompareScreenState extends State<CompareScreen> {
   }
 
   Widget _resultMapOverlay(CompareResult r) {
+    if (_recognitionModeSelected) {
+      final reference = _diffSlider < .5;
+      final imageSize =
+          _currentRecognitionAlignedSize ?? _refImgSize ?? Size.zero;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          _diffOverlay(null, _refAligned ?? _refImg, _cmpAligned ?? _cmpImg,
+              _resultCmpCtrl,
+              imageSize: imageSize, recognition: true),
+          Positioned(
+            top: 8,
+            right: 8,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 260),
+              child: _recognitionStatus(reference: reference, comparison: true),
+            ),
+          ),
+        ],
+      );
+    }
     final displayMode = _inspectionTool == _InspectionTool.point
         ? _ResultMapMode.overlay
         : _resultMapMode;
     final diff = switch (displayMode) {
       _ResultMapMode.deltaE => r.diffL3,
       _ResultMapMode.geometry => r.geometryDiff,
-      _ResultMapMode.overlay => null,
+      _ResultMapMode.overlay ||
+      _ResultMapMode.barcode ||
+      _ResultMapMode.ocr =>
+        null,
     };
     final refBase = displayMode == _ResultMapMode.geometry
         ? r.geometryRefCanonical ?? r.refCanonical
@@ -8067,7 +8528,7 @@ class _CompareScreenState extends State<CompareScreen> {
     if (ai == null) {
       return _inspectorSection('AI анализ', const [
         Text(
-          'AI-отчёт появится после нажатия «AI-анализ» в строке режимов сравнения.',
+          'Запустите AI-проверку в строке образца или меню сравнения.',
           style: TextStyle(fontSize: 11, height: 1.4, color: Colors.black54),
         ),
       ]);
@@ -8611,6 +9072,7 @@ class _CompareScreenState extends State<CompareScreen> {
     Uint8List? canonCmp,
     TransformationController ctrl, {
     required Size imageSize,
+    bool recognition = false,
   }) {
     final Uint8List? refBase = canonRef ?? _refImg;
     final Uint8List? cmpBase = canonCmp ?? _cmpAligned ?? _cmpImg;
@@ -8661,6 +9123,13 @@ class _CompareScreenState extends State<CompareScreen> {
                           Opacity(
                             opacity: _diffSlider,
                             child: _uiImage(diffPng, fit: BoxFit.contain),
+                          ),
+                        if (recognition)
+                          _recognitionLayer(
+                            reference: _diffSlider < .5,
+                            comparison: true,
+                            aligned: _diffSlider >= .5 && _cmpAligned != null,
+                            imageSize: imageSize,
                           ),
                         if (_pointProbe != null)
                           CustomPaint(
@@ -9980,6 +10449,64 @@ class _AnchorLoupePainter extends CustomPainter {
         oldDelegate.roughPoint != roughPoint ||
         oldDelegate.selectedPoint != selectedPoint;
   }
+}
+
+class _RecognitionMarksPainter extends CustomPainter {
+  final List<_RecognitionMark> marks;
+  final Size imageSize;
+
+  _RecognitionMarksPainter({required this.marks, required this.imageSize});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (imageSize.isEmpty || size.isEmpty) return;
+    final scale =
+        min(size.width / imageSize.width, size.height / imageSize.height);
+    final imageRect = Rect.fromCenter(
+        center: size.center(Offset.zero),
+        width: imageSize.width * scale,
+        height: imageSize.height * scale);
+    canvas.save();
+    canvas.clipRect(imageRect);
+    for (final mark in marks) {
+      final points = mark.corners
+          .map((p) => Offset(imageRect.left + p.dx * imageRect.width,
+              imageRect.top + p.dy * imageRect.height))
+          .toList();
+      final path = Path()..addPolygon(points, true);
+      canvas.drawPath(path, Paint()..color = mark.color.withValues(alpha: .10));
+      canvas.drawPath(
+          path,
+          Paint()
+            ..color = mark.color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2);
+      if (mark.label.isNotEmpty) {
+        final text = TextPainter(
+          text: TextSpan(
+              text: mark.label,
+              style: const TextStyle(color: Colors.white, fontSize: 10)),
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: imageRect.width);
+        final bounds = path.getBounds();
+        final x = bounds.left
+            .clamp(imageRect.left,
+                max(imageRect.left, imageRect.right - text.width - 6))
+            .toDouble();
+        final y = (bounds.top - text.height - 4)
+            .clamp(imageRect.top,
+                max(imageRect.top, imageRect.bottom - text.height - 4))
+            .toDouble();
+        canvas.drawRect(Rect.fromLTWH(x, y, text.width + 6, text.height + 4),
+            Paint()..color = mark.color);
+        text.paint(canvas, Offset(x + 3, y + 2));
+      }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _RecognitionMarksPainter oldDelegate) => true;
 }
 
 class _ProbePointPainter extends CustomPainter {

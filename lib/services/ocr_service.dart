@@ -28,11 +28,14 @@ class TextDiff {
   final List<String> missing; // есть в эталоне, нет в фото
   final List<String> extra; // есть в фото, нет в эталоне
   final double similarity; // 0–100%
+  final List<int> missingIndices, extraIndices;
 
   const TextDiff({
     required this.missing,
     required this.extra,
     required this.similarity,
+    this.missingIndices = const [],
+    this.extraIndices = const [],
   });
 
   bool get allOk => similarity == 100 && missing.isEmpty && extra.isEmpty;
@@ -69,6 +72,10 @@ class OcrService {
     required EntitlementSnapshot entitlements,
     required bool enabled,
     Future<OcrResult> Function(Uint8List)? recognizeImage,
+    void Function(bool isReference, OcrResult result)? onScan,
+    void Function(TextDiff diff)? onCompared,
+    void Function(String message)? onDiagnostic,
+    void Function(bool isReference, int percent)? onProgress,
   }) async {
     if (!isAllowed(entitlements)) {
       return _stage(
@@ -83,12 +90,25 @@ class OcrService {
           'Распознавание текста недоступно на этой платформе.');
     }
     final scan = recognizeImage ?? recognize;
+    var side = 'Эталон';
     try {
       // The native service uses a timestamp-based temporary filename.
       // Keep the two recognitions sequential so they cannot overwrite it.
-      final ref = await scan(reference).timeout(const Duration(seconds: 15));
-      final cmp = await scan(sample).timeout(const Duration(seconds: 15));
+      Future<OcrResult> read(Uint8List bytes, bool isReference) => kIsWeb &&
+              recognizeImage == null
+          ? recognize(bytes,
+              onProgress: (percent) => onProgress?.call(isReference, percent))
+          : scan(bytes).timeout(const Duration(seconds: 15));
+      final ref = await read(reference, true);
+      onScan?.call(true, ref);
+      side = 'Образец';
+      final cmp = await read(sample, false);
+      onScan?.call(false, cmp);
       if (ref.hasError || cmp.hasError) {
+        onDiagnostic?.call([
+          if (ref.hasError) 'Эталон: ${ref.error}',
+          if (cmp.hasError) 'Образец: ${cmp.error}'
+        ].join(' · '));
         return _stage('Не проверено', 'ошибка распознавания',
             'Не удалось распознать текст на одном или обоих изображениях.');
       }
@@ -97,23 +117,29 @@ class OcrService {
             'На одном или обоих изображениях нет распознанного текста.');
       }
       final diff = compareTexts(ref.fullText, cmp.fullText);
+      onCompared?.call(diff);
       return _stage(
           diff.allOk ? 'OK' : 'Внимание',
           '${diff.similarity.toStringAsFixed(1)}%',
           diff.allOk
               ? 'Текст совпадает по распознанным словам и числам.'
               : 'Есть пропущенные или лишние слова и числа.');
-    } catch (_) {
+    } catch (error) {
+      onDiagnostic?.call('$side: $error');
       return _stage('Не проверено', 'ошибка распознавания',
           'Не удалось выполнить распознавание текста.');
     }
   }
 
-  static Future<OcrResult> recognize(Uint8List bytes) async {
+  static Future<OcrResult> recognize(
+    Uint8List bytes, {
+    void Function(int percent)? onProgress,
+  }) async {
     // Local Tesseract on the web; existing ML Kit on Android/iOS.
     if (kIsWeb) {
       try {
-        return await browser.recognizeBrowserText(bytes);
+        return await browser.recognizeBrowserText(bytes,
+            onProgress: onProgress);
       } catch (error) {
         return OcrResult('', [], error: error.toString());
       }
@@ -191,6 +217,7 @@ class OcrService {
     final cmpMiddle = cmpWords.sublist(prefix, cmpWords.length - suffix);
     final missing = <String>[];
     final extra = <String>[];
+    final missingIndices = <int>[], extraIndices = <int>[];
     var matched = prefix + suffix;
 
     final m = refMiddle.length;
@@ -201,6 +228,8 @@ class OcrService {
     if (m == 0 || n == 0 || (m + 1) * (n + 1) > 4000000) {
       missing.addAll(refMiddle);
       extra.addAll(cmpMiddle);
+      missingIndices.addAll(List.generate(m, (i) => prefix + i));
+      extraIndices.addAll(List.generate(n, (i) => prefix + i));
     } else {
       // Longest common subsequence; preserves insertion/deletion alignment
       // while requiring the original order of words/numbers.
@@ -221,19 +250,55 @@ class OcrService {
           i++;
           j++;
         } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+          missingIndices.add(prefix + i);
           missing.add(refMiddle[i++]);
         } else {
+          extraIndices.add(prefix + j);
           extra.add(cmpMiddle[j++]);
         }
       }
       missing.addAll(refMiddle.skip(i));
       extra.addAll(cmpMiddle.skip(j));
+      for (; i < m; i++) {
+        missingIndices.add(prefix + i);
+      }
+      for (; j < n; j++) {
+        extraIndices.add(prefix + j);
+      }
     }
 
     final total = refWords.length + cmpWords.length;
     final similarity = (matched * 2 / total * 100).clamp(0.0, 100.0);
 
-    return TextDiff(missing: missing, extra: extra, similarity: similarity);
+    return TextDiff(
+        missing: missing,
+        extra: extra,
+        similarity: similarity,
+        missingIndices: missingIndices,
+        extraIndices: extraIndices);
+  }
+
+  /// Use the same token positions as compareTexts; never guess locations
+  /// from just the value of a repeated word.
+  static List<OcrBlock> changedBlocks(OcrResult result, List<int> indices) {
+    final tokens = _tokenize(result.fullText);
+    final blockTokens = result.blocks.map((b) => _tokenize(b.text)).toList();
+    final flattened = blockTokens.expand((words) => words).toList();
+    if (flattened.length != tokens.length) return [];
+    for (var i = 0; i < tokens.length; i++) {
+      if (flattened[i] != tokens[i]) return [];
+    }
+    final changed = indices.toSet();
+    var start = 0;
+    final blocks = <OcrBlock>[];
+    for (var i = 0; i < blockTokens.length; i++) {
+      final end = start + blockTokens[i].length;
+      if (changed.any((index) => index >= start && index < end)) {
+        blocks.add(result.blocks[i]);
+      }
+      start = end;
+    }
+    return blocks;
   }
 
   static List<String> _tokenize(String text) {

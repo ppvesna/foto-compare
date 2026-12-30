@@ -7,6 +7,8 @@ import 'package:photo_compare/services/barcode_web_stub.dart'
     if (dart.library.js_interop) 'package:photo_compare/services/barcode_web.dart'
     as browser;
 import 'package:photo_compare/services/barcode_service.dart';
+import 'package:photo_compare/screens/compare_screen.dart';
+import 'package:photo_compare/widgets/crop_frame_screen.dart';
 
 BarcodeResult code(String value) => BarcodeResult(
       value: value,
@@ -136,6 +138,78 @@ void main() {
           step: 'mixed ${i + 1}/10 EAN-13');
     }
   }, skip: !kIsWeb ? 'Browser-only ZXing-WASM reader.' : false);
+
+  test('barcode: comparison uses full-resolution print crops for small EAN-13',
+      () async {
+    // 2 pixels per EAN module on a large photographed sheet: resizing the
+    // selected print area to the 1404 px comparison plane loses the bars.
+    final sheet = img.Image(width: 3800, height: 2000);
+    img.fill(sheet, color: img.ColorRgb8(255, 255, 255));
+    final ean = img.decodePng(_ean13Image(scale: 2))!;
+    img.compositeImage(sheet, ean, dstX: 2717, dstY: 1420);
+    final cropped = await CropFrameScreen.apply(img.encodePng(sheet, level: 1),
+        const CropSelection(x: 100, y: 100, width: 3600, height: 1800));
+    final printArea = img.decodePng(cropped)!;
+    expect((printArea.width, printArea.height), (3600, 1800));
+    final aligned = img.encodePng(
+        img.copyResize(printArea,
+            width: 1404, interpolation: img.Interpolation.linear),
+        level: 1);
+    final sourceSample = Uint8List.fromList(cropped);
+    final alignedSample = Uint8List.fromList(aligned);
+    final images = CompareImageInputs(
+      sourceReference: cropped,
+      sourceSample: sourceSample,
+      alignedReference: aligned,
+      alignedSample: alignedSample,
+    );
+    // Both original and comparison inputs coexist; the aligned inputs still
+    // drive geometry/color, while barcodes read only the cropped sources.
+    expect(images.reference, same(aligned));
+    expect(images.sample, same(alignedSample));
+    var calls = 0;
+    await images.checkBarcodes(
+        enabled: true,
+        allowed: true,
+        compareValues: true,
+        check: (reference, sample,
+            {required enabled,
+            required allowed,
+            required compareValues}) async {
+          calls++;
+          expect(reference, same(cropped));
+          expect(sample, same(sourceSample));
+          expect(enabled && allowed && compareValues, isTrue);
+          return BarcodeService.notChecked;
+        });
+    expect(calls, 1);
+    if (!kIsWeb) return;
+    expect(await BarcodeService.scanImage(aligned), isEmpty,
+        reason: 'The reduced comparison image must lose the fine barcode');
+    final decoded = await BarcodeService.scanImage(cropped);
+    expect(decoded.map((code) => code.value), ['5901234123457']);
+    expect(decoded.single.displayFormat, 'EAN-13');
+    expect(decoded.single.corners, hasLength(4));
+    expect(
+        decoded.single.corners.every((p) =>
+            p.dx >= 0 &&
+            p.dy >= 0 &&
+            p.dx <= printArea.width &&
+            p.dy <= printArea.height),
+        isTrue);
+    final scans = <bool, List<String>>{};
+    final result = await images.checkBarcodes(
+        enabled: true,
+        allowed: true,
+        compareValues: true,
+        onScan: (isReference, codes) =>
+            scans[isReference] = codes.map((c) => c.value).toList());
+    expect(scans, {
+      true: ['5901234123457'],
+      false: ['5901234123457']
+    });
+    expect(result.status, 'OK');
+  });
 
   test('barcode: web reads real Code 128 and DataMatrix images', () async {
     expect(await browser.browserBarcodeFormats(),
@@ -270,7 +344,7 @@ Uint8List _qrImage(List<String> rows) {
 }
 
 // EAN-13 5901234123457 (valid check digit 7), with quiet zones.
-Uint8List _ean13Image() {
+Uint8List _ean13Image({int scale = 4}) {
   const left = [
     '0001101',
     '0011001',
@@ -292,7 +366,7 @@ Uint8List _ean13Image() {
       '${complement(left[1])}${complement(left[2])}${complement(left[3])}'
       '${complement(left[4])}${complement(left[5])}${complement(left[7])}'
       '101';
-  const scale = 4, quiet = 12;
+  const quiet = 12;
   final image =
       img.Image(width: (bits.length + 2 * quiet) * scale, height: 220);
   img.fill(image, color: img.ColorRgb8(255, 255, 255));

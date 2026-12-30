@@ -1,3 +1,4 @@
+import 'dart:ui' show Offset;
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart'
@@ -38,6 +39,7 @@ class BarcodeResult {
   final String displayFormat;
   final int widthPx;
   final int heightPx;
+  final List<Offset> corners;
   final double scalePct;
   final double minPct;
   final double maxPct;
@@ -47,6 +49,7 @@ class BarcodeResult {
     required this.displayFormat,
     required this.widthPx,
     required this.heightPx,
+    this.corners = const [],
     required this.scalePct,
     required this.minPct,
     required this.maxPct,
@@ -98,6 +101,7 @@ class BarcodeService {
     required bool enabled,
     required bool allowed,
     required bool compareValues,
+    void Function(bool isReference, List<BarcodeResult> codes)? onScan,
   }) async {
     if (!enabled) {
       return _stage('Отключено', 'не проверялись',
@@ -115,7 +119,9 @@ class BarcodeService {
     try {
       // Scan separately: scanImage uses a timestamp-based temporary filename.
       final refCodes = await scanImage(reference);
+      onScan?.call(true, refCodes);
       final sampleCodes = await scanImage(sample);
+      onScan?.call(false, sampleCodes);
       return evaluate(refCodes, sampleCodes, compareValues: compareValues);
     } catch (_) {
       return _stage('Не проверено', 'ошибка распознавания',
@@ -209,6 +215,7 @@ class BarcodeService {
             },
             widthPx: code.widthPx,
             heightPx: code.heightPx,
+            corners: code.corners,
             // Browser pixels are not a calibrated physical measurement.
             scalePct: 0,
             minPct: 0,
@@ -252,6 +259,7 @@ class BarcodeService {
           displayFormat: fmt,
           widthPx: w,
           heightPx: h,
+          corners: [box.topLeft, box.topRight, box.bottomRight, box.bottomLeft],
           scalePct: scalePct.clamp(0, 999),
           minPct: spec?.minPct ?? 80,
           maxPct: spec?.maxPct ?? 200,

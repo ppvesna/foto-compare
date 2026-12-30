@@ -1,3 +1,4 @@
+import 'dart:ui' show Offset;
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
@@ -11,6 +12,7 @@ typedef BrowserBarcode = ({
   String format,
   int widthPx,
   int heightPx,
+  List<Offset> corners,
 });
 
 const _assetDirectory = 'assets/zxing/';
@@ -194,15 +196,17 @@ Future<List<BrowserBarcode>> scanBrowserBarcodes(Uint8List bytes) async {
       if (format == null) continue;
       final position = code.getProperty<JSObject>('position'.toJS);
       final xs = <double>[], ys = <double>[];
+      final corners = <Offset>[];
       for (final corner in [
         'topLeft',
         'topRight',
-        'bottomLeft',
-        'bottomRight'
+        'bottomRight',
+        'bottomLeft'
       ]) {
         final point = position.getProperty<JSObject>(corner.toJS);
         xs.add(point.getProperty<JSNumber>('x'.toJS).toDartDouble);
         ys.add(point.getProperty<JSNumber>('y'.toJS).toDartDouble);
+        corners.add(Offset(xs.last, ys.last));
       }
       xs.sort();
       ys.sort();
@@ -211,6 +215,7 @@ Future<List<BrowserBarcode>> scanBrowserBarcodes(Uint8List bytes) async {
         format: format,
         widthPx: (xs.last - xs.first).round(),
         heightPx: (ys.last - ys.first).round(),
+        corners: corners,
       ));
     }
     return results;

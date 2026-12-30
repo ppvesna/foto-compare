@@ -1,3 +1,4 @@
+import 'dart:ui' show Offset;
 import 'dart:typed_data';
 
 typedef BrowserBarcode = ({
@@ -5,6 +6,7 @@ typedef BrowserBarcode = ({
   String format,
   int widthPx,
   int heightPx,
+  List<Offset> corners,
 });
 
 bool get isBrowserBarcodeAvailable => false;

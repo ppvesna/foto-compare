@@ -9,7 +9,8 @@ import 'package:web/web.dart' as web;
 import 'ocr_service.dart' show OcrBlock, OcrResult;
 
 const _directory = 'assets/tesseract/';
-const _deadline = Duration(seconds: 15);
+const _initializationDeadline = Duration(seconds: 15);
+const _recognitionDeadline = Duration(seconds: 60);
 
 bool get isBrowserOcrAvailable =>
     globalContext.has('WebAssembly') &&
@@ -40,7 +41,7 @@ Future<JSObject> _loadApi() async {
     });
     try {
       web.document.head!.appendChild(script);
-      await ready.future.timeout(_deadline);
+      await ready.future.timeout(_initializationDeadline);
     } finally {
       await load.cancel();
       await error.cancel();
@@ -58,6 +59,28 @@ Future<JSObject> _loadApi() async {
 class _WorkerSignals {
   String? _error;
   Completer<String>? _active;
+  void Function(int percent)? _onProgress;
+  int _lastProgress = -1;
+
+  // Tesseract's logger is shared by the worker, but the callback belongs
+  // only to the currently running image, never to initialization or a
+  // previous recognition.
+  void reportProgress(int percent) {
+    final callback = _onProgress;
+    if (callback == null || percent <= _lastProgress) return;
+    _lastProgress = percent;
+    callback(percent);
+  }
+
+  void log(JSObject message) {
+    if (_onProgress == null) return;
+    final status = message.getProperty<JSString?>('status'.toJS)?.toDart;
+    if (status != 'recognizing text') return;
+    final progress =
+        message.getProperty<JSNumber?>('progress'.toJS)?.toDartDouble;
+    if (progress == null || !progress.isFinite) return;
+    reportProgress((progress * 100).floor().clamp(0, 100));
+  }
 
   void fail(String error) {
     _error = error;
@@ -65,17 +88,27 @@ class _WorkerSignals {
     if (active != null && !active.isCompleted) active.complete(error);
   }
 
-  Future<T> run<T>(Future<T> Function() operation) async {
+  Future<T> run<T>(
+    Future<T> Function() operation, {
+    required Duration deadline,
+    void Function(int percent)? onProgress,
+  }) async {
     if (_error case final error?) throw StateError(error);
     final pending = Completer<String>();
     _active = pending;
+    _onProgress = onProgress;
+    _lastProgress = -1;
     try {
-      return await Future.any<T>([
+      reportProgress(0);
+      final result = await Future.any<T>([
         operation(),
         pending.future.then<T>((reason) => throw StateError(reason)),
-      ]).timeout(_deadline);
+      ]).timeout(deadline);
+      reportProgress(100);
+      return result;
     } finally {
       _active = null;
+      _onProgress = null;
     }
   }
 }
@@ -95,12 +128,19 @@ class _WorkerSession {
     }
   }
 
-  Future<JSObject> recognize(Uint8List bytes) async {
+  Future<JSObject> recognize(
+    Uint8List bytes, {
+    void Function(int percent)? onProgress,
+  }) async {
     final output = JSObject()..setProperty('blocks'.toJS, true.toJS);
-    return signals.run(() => worker
-        .callMethod<JSPromise<JSObject>>(
-            'recognize'.toJS, bytes.toJS, JSObject(), output)
-        .toDart);
+    return signals.run(
+      () => worker
+          .callMethod<JSPromise<JSObject>>(
+              'recognize'.toJS, bytes.toJS, JSObject(), output)
+          .toDart,
+      deadline: _recognitionDeadline,
+      onProgress: onProgress,
+    );
   }
 }
 
@@ -113,6 +153,8 @@ Future<_WorkerSession> _createSession() async {
     ..setProperty('langPath'.toJS, _assetUrl('').toJS)
     ..setProperty('workerBlobURL'.toJS, false.toJS)
     ..setProperty('cacheMethod'.toJS, 'none'.toJS)
+    ..setProperty(
+        'logger'.toJS, ((JSObject message) => signals.log(message)).toJS)
     ..setProperty(
         'errorHandler'.toJS,
         ((JSAny? error) {
@@ -128,7 +170,8 @@ Future<_WorkerSession> _createSession() async {
           options)
       .toDart;
   try {
-    final worker = await signals.run(() => starting);
+    final worker =
+        await signals.run(() => starting, deadline: _initializationDeadline);
     return _WorkerSession(worker, signals);
   } catch (_) {
     // If initialization completes late, clean up the abandoned worker.
@@ -144,24 +187,37 @@ Future<void> _queue = Future.value();
 
 // One local worker per document; calls cannot overlap. A failed operation
 // discards the worker so the next independent scan can start cleanly.
-Future<OcrResult> recognizeBrowserText(Uint8List bytes) {
-  final result = _queue.then((_) => _recognize(bytes));
+Future<OcrResult> recognizeBrowserText(
+  Uint8List bytes, {
+  void Function(int percent)? onProgress,
+}) {
+  final result = _queue.then((_) => _recognize(bytes, onProgress: onProgress));
   _queue = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
   return result;
 }
 
-Future<OcrResult> _recognize(Uint8List bytes) async {
+Future<OcrResult> _recognize(
+  Uint8List bytes, {
+  void Function(int percent)? onProgress,
+}) async {
   if (bytes.isEmpty) throw const FormatException('Empty OCR image');
   // Validate encoded bytes before involving the worker. Invalid input must
   // not crash a healthy worker or be mistaken for an empty valid image.
-  final bitmap = await web.window
-      .createImageBitmap(web.Blob([bytes.toJS].toJS))
-      .toDart
-      .timeout(_deadline);
-  bitmap.close();
+  try {
+    final bitmap = await web.window
+        .createImageBitmap(web.Blob([bytes.toJS].toJS))
+        .toDart
+        .timeout(_initializationDeadline);
+    bitmap.close();
+  } catch (error) {
+    throw StateError('декодирование фото: $error');
+  }
+  var phase = 'загрузка JS / запуск worker и языков';
   try {
     final session = _session ??= await _createSession();
-    final response = await session.recognize(bytes);
+    phase = 'распознавание изображения';
+    final response = await session.recognize(bytes, onProgress: onProgress);
+    phase = 'чтение результата OCR';
     final data = response.getProperty<JSObject>('data'.toJS);
     final text = data.getProperty<JSString>('text'.toJS).toDart;
     final blocks = <OcrBlock>[];
@@ -185,6 +241,6 @@ Future<OcrResult> _recognize(Uint8List bytes) async {
     _session = null;
     if (failed != null) await failed.terminate();
     if (kDebugMode) debugPrintSynchronously('Local OCR failed: $error');
-    rethrow;
+    throw StateError('$phase: $error');
   }
 }

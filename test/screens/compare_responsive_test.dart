@@ -14,6 +14,87 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:photo_compare/capabilities/storage/storage.dart';
 
 void main() {
+  test('recognition corners follow real perspective and source resize', () {
+    const corners = [
+      Offset(1000, 500),
+      Offset(1200, 500),
+      Offset(1200, 600),
+      Offset(1000, 600),
+    ];
+    const source = Size(4000, 2000);
+    final reference = projectRecognitionCorners(corners, sourceSize: source);
+    expect(reference.first, const Offset(.25, .25));
+    final projected = projectRecognitionCorners(corners,
+        sourceSize: source,
+        alignedSize: const Size(800, 400),
+        homography: const [1, 0, 20, 0, 1, 10, .001, 0, 1],
+        sourceScale: .4);
+    expect(projected.first.dx, closeTo(420 / 1.4 / 800, 1e-8));
+    expect(projected.first.dy, closeTo(210 / 1.4 / 400, 1e-8));
+    expect(
+        projectRecognitionCorners(corners,
+            sourceSize: source,
+            alignedSize: const Size(800, 400),
+            homography: const [1, 0, 0, 0, 1, 0, 0, 0, 0]),
+        isEmpty);
+  });
+
+  testWidgets('comparison side tools stay narrow, equal and reachable',
+      (tester) async {
+    final names = [
+      'ΔE',
+      'Геометрия',
+      'Наложение',
+      'Точка',
+      'Лупа',
+      'Штрихкоды',
+      'OCR',
+      'AI-анализ'
+    ];
+    for (final size in [const Size(1100, 620), const Size(390, 220)]) {
+      await tester.binding.setSurfaceSize(size);
+      var selected = '';
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: ComparisonSideTools(
+            canvas: SizedBox.expand(key: const ValueKey('test-canvas')),
+            tools: (height, compact) => [
+              for (final name in names)
+                SizedBox(
+                  height: height,
+                  child: TextButton(
+                    key: ValueKey(name),
+                    onPressed: () => selected = name,
+                    child: Text(name,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final panel = find.byKey(const ValueKey('comparison-side-tools'));
+      final canvas = tester.getRect(find.byKey(const ValueKey('test-canvas')));
+      final rect = tester.getRect(panel);
+      expect(rect.width, inInclusiveRange(size.width * .15, size.width * .20));
+      expect(rect.right, closeTo(canvas.right - 5, 1));
+      expect(rect.bottom, closeTo(canvas.bottom - 5, 1));
+      expect(rect.height, lessThan(canvas.height));
+      final buttonWidth =
+          tester.getSize(find.byKey(const ValueKey('ΔE'))).width;
+      expect(tester.getSize(find.byKey(const ValueKey('AI-анализ'))).width,
+          buttonWidth);
+      expect(selected, isEmpty);
+      await tester.ensureVisible(find.byKey(const ValueKey('AI-анализ')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('AI-анализ')));
+      expect(selected, 'AI-анализ');
+      expect(tester.takeException(), isNull);
+    }
+    await tester.binding.setSurfaceSize(null);
+  });
+
   testWidgets('personal Pro retries a cloud sample from its checked cell',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1440, 1000));

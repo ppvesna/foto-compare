@@ -4,11 +4,52 @@ import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 import 'package:photo_compare/features/billing/domain/entitlement.dart';
 import 'package:photo_compare/services/ocr_service.dart';
+import 'package:photo_compare/screens/compare_screen.dart';
 
 void main() {
   final reference = Uint8List.fromList([1]);
   final sample = Uint8List.fromList([2]);
   final pro = EntitlementSnapshot.forPlan(PlanTier.pro);
+
+  test('OCR maps repeated changed tokens to the correct recognized block', () {
+    const ref = OcrResult('A 1 A 2', [
+      OcrBlock('A 1', 0, 0, 20, 10),
+      OcrBlock('A 2', 0, 20, 20, 30),
+    ]);
+    const sample = OcrResult('A 1 A 3', [
+      OcrBlock('A 1', 0, 0, 20, 10),
+      OcrBlock('A 3', 0, 20, 20, 30),
+    ]);
+    final diff = OcrService.compareTexts(ref.fullText, sample.fullText);
+    expect(
+        OcrService.changedBlocks(ref, diff.missingIndices), [ref.blocks.last]);
+    expect(OcrService.changedBlocks(sample, diff.extraIndices),
+        [sample.blocks.last]);
+    expect(
+        OcrService.changedBlocks(
+            const OcrResult('A 1 A 2', [
+              OcrBlock('A 2', 0, 0, 20, 10),
+            ]),
+            diff.missingIndices),
+        isEmpty);
+  });
+
+  test('OCR exposes failed image and exact error without reporting OK',
+      () async {
+    String? diagnostic;
+    final result = await OcrService.check(
+      reference,
+      sample,
+      entitlements: pro,
+      enabled: true,
+      recognizeImage: (bytes) async => bytes == reference
+          ? const OcrResult('', [], error: 'worker timed out')
+          : const OcrResult('123', []),
+      onDiagnostic: (message) => diagnostic = message,
+    );
+    expect(result.status, 'Не проверено');
+    expect(diagnostic, 'Эталон: worker timed out');
+  });
 
   test('OCR does not call recognizer in Free or when disabled', () async {
     var calls = 0;
@@ -158,6 +199,73 @@ void main() {
     expect(repeat.extra, hasLength(1));
   });
 
+  test('OCR comparison uses full-resolution print crops for fine text',
+      () async {
+    ({Uint8List source, Uint8List aligned}) makePhoto(String lot) {
+      final sheet = img.Image(width: 3800, height: 2000);
+      img.fill(sheet, color: img.ColorRgb8(255, 255, 255));
+      img.drawString(sheet, lot,
+          font: img.arial14, x: 2640, y: 1320, color: img.ColorRgb8(0, 0, 0));
+      // Same pixel crop as a selected print area; no resampling at this step.
+      final crop =
+          img.copyCrop(sheet, x: 100, y: 100, width: 3600, height: 1800);
+      final aligned = img.copyResize(crop,
+          width: 1404, interpolation: img.Interpolation.linear);
+      return (
+        source: img.encodePng(crop, level: 1),
+        aligned: img.encodePng(aligned, level: 1)
+      );
+    }
+
+    final ref = makePhoto('LOT 12345');
+    final cmp = makePhoto('LOT 12346');
+    final inputs = CompareImageInputs(
+        sourceReference: ref.source,
+        sourceSample: cmp.source,
+        alignedReference: ref.aligned,
+        alignedSample: cmp.aligned);
+    expect(inputs.reference, same(ref.aligned));
+    expect(inputs.sample, same(cmp.aligned));
+
+    final calls = <Uint8List>[];
+    final scans = <bool, String>{};
+    TextDiff? capturedDiff;
+    final status = await inputs.checkOcr(
+        entitlements: pro,
+        enabled: true,
+        onScan: (isReference, result) => scans[isReference] = result.fullText,
+        onCompared: (diff) => capturedDiff = diff,
+        recognizeImage: (bytes) async {
+          calls.add(bytes);
+          return OcrResult(bytes == ref.source ? 'LOT 12345' : 'LOT 12346', []);
+        });
+    expect(calls, hasLength(2));
+    expect(calls.first, same(ref.source));
+    expect(calls.last, same(cmp.source));
+    expect(scans, {true: 'LOT 12345', false: 'LOT 12346'});
+    expect(capturedDiff?.missing, ['12345']);
+    expect(capturedDiff?.extra, ['12346']);
+    expect(status.status, 'Внимание');
+    if (!kIsWeb) return;
+
+    // Real Tesseract on the same fixtures, not a mocked recognition result.
+    final reduced = await OcrService.recognize(ref.aligned);
+    expect(reduced.error, isNull, reason: reduced.error);
+    expect(reduced.fullText, isNot(contains('LOT 12345')));
+    final decoded = <String>[];
+    final checked = await inputs.checkOcr(
+        entitlements: pro,
+        enabled: true,
+        recognizeImage: (bytes) async {
+          final result = await OcrService.recognize(bytes);
+          expect(result.error, isNull, reason: result.error);
+          decoded.add(result.fullText.trim());
+          return result;
+        });
+    expect(decoded, ['LOT 12345', 'LOT 12346']);
+    expect(checked.status, 'Внимание');
+  });
+
   test('OCR web recognizes English, German and Russian and compares digits',
       () async {
     expect(OcrService.isAvailable, isTrue);
@@ -170,8 +278,14 @@ void main() {
 
     final first = await fixture('reference');
     final second = await fixture('sample');
-    final text = await OcrService.recognize(first);
+    final progress = <int>[];
+    final text = await OcrService.recognize(first, onProgress: progress.add);
     expect(text.error, isNull, reason: text.error);
+    expect(progress.first, 0);
+    expect(progress.last, 100);
+    expect(progress, orderedEquals(progress.toSet().toList()..sort()));
+    expect(progress.any((value) => value > 0 && value < 100), isTrue,
+        reason: 'Tesseract logger must report real intermediate progress');
     expect(text.fullText.toUpperCase(), contains('PRINT CHECK'));
     expect(text.fullText.toUpperCase(), contains('GRÜNE TINTE'));
     expect(text.fullText.toUpperCase(), contains('ПРОВЕРКА 1'));
@@ -180,7 +294,19 @@ void main() {
         (await OcrService.check(first, bytes, entitlements: pro, enabled: true))
             .status;
     expect(await status(first), 'OK');
-    expect(await status(second), 'Внимание');
+    final bySide = <bool, List<int>>{};
+    final compared = await OcrService.check(first, second,
+        entitlements: pro,
+        enabled: true,
+        onProgress: (isReference, percent) =>
+            bySide.putIfAbsent(isReference, () => []).add(percent));
+    expect(compared.status, 'Внимание');
+    expect(bySide.keys, [true, false]);
+    for (final values in bySide.values) {
+      expect(values.first, 0);
+      expect(values.last, 100);
+      expect(values, orderedEquals(values.toSet().toList()..sort()));
+    }
     final blank = img.Image(width: 720, height: 245);
     img.fill(blank, color: img.ColorRgb8(255, 255, 255));
     expect(await status(img.encodePng(blank)), 'Не распознано');
