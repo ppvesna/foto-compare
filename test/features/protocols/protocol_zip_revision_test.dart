@@ -58,6 +58,42 @@ void main() {
     expect(zip.findFile('Карта отличий.png')!.content, map);
   }
 
+  test('readable report hides technical JSON but ZIP preserves all parameters',
+      () {
+    final protocol = CheckProtocol.fromJson({
+      ...v1.toJson(),
+      'cameraProfileName': 'Камера 1',
+      'deltaEFormula': 'ΔE00',
+      'apertureMm': 5,
+      'captureLighting': 'D50',
+      'captureFilter': 'Без фильтра',
+      'comparisonAlgorithm': 'trimatrix',
+      'comparisonParameters': {
+        'cameraProfile': {
+          'internalCoefficients': [1, 2, 3]
+        },
+        'referenceLayout': {
+          'homography': [1, 0, 0]
+        },
+      },
+    });
+    final bytes = ProtocolBundle.full(protocol,
+        reference: map1, sample: map2, preview: map1);
+    expectSnapshot(bytes, protocol, map1);
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final report =
+        utf8.decode(zip.findFile('Протокол.txt')!.content as List<int>);
+    expect(report, contains('Профиль камеры: Камера 1'));
+    expect(report, contains('Формула цветового различия: ΔE00'));
+    expect(report, contains('Освещение: D50'));
+    expect(report, contains('Алгоритм: Trimatrix'));
+    expect(report, isNot(contains('internalCoefficients')));
+    expect(report, isNot(contains('homography')));
+    expect(report, isNot(contains('referenceLayout')));
+    expect(ProtocolBundle.readProtocol(bytes).comparisonParameters,
+        protocol.comparisonParameters);
+  });
+
   test(
       'a ZIP in progress keeps its resolved revision while a new map is published',
       () async {

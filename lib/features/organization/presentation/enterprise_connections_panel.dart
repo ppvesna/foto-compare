@@ -89,7 +89,7 @@ class _EnterpriseConnectionsPanelState
             style: TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
         const Text(
-            'Специалисты предприятия устанавливают Trimatrix Connector по инструкции. Можно настроить самостоятельно или с нашей помощью. Для подключения нужны адрес коннектора и его ключ.'),
+            'Для подключения нужны адрес Trimatrix Connector и его ключ. Варианты хранения ZIP: отдельная папка в Google Drive владельца организации, Shared Drive или файловый сервер/NAS. Личный Drive сотрудников не используется.'),
         const SizedBox(height: 8),
         for (final kind in ['storage', 'agent']) _editor(kind),
         if (_busy) const LinearProgressIndicator(),
@@ -98,7 +98,7 @@ class _EnterpriseConnectionsPanelState
               padding: const EdgeInsets.only(top: 8), child: Text(_message!)),
         const SizedBox(height: 8),
         const Text(
-            'Сервер хранит изображения; список работ, права, сообщения и протоколы остаются в платформе. Смена подключения не переносит старые файлы. Проверка связи с агентом не запускает платную AI-проверку.'),
+            'Список работ, права, сообщения и компактные карточки проверок остаются в платформе. Смена подключения не переносит старые файлы. Проверка связи с агентом не запускает платную AI-проверку.'),
       ]);
   bool _dirty(String kind, EnterpriseConnection? connection) =>
       _secrets[kind]!.text.isNotEmpty ||

@@ -10,7 +10,14 @@ FROM unnest(ARRAY['owner','peer','outsider']) items(key);
 SELECT set_config('request.jwt.claim.sub',current_setting('test.ent.owner'),TRUE);
 SET LOCAL ROLE authenticated;
 SELECT set_config('test.ent.org',create_organization_v2('Connector smoke')::TEXT,TRUE);
+-- Legacy organizations without an explicit assignment remain compatible.
+SELECT enterprise_connections_v1(current_setting('test.ent.org')::UUID);
 RESET ROLE;
+-- The owner is personally Pro, but the organization has its own Enterprise plan.
+UPDATE auth.users SET raw_app_meta_data=jsonb_build_object('plan','pro','subscription_status','active')
+WHERE id=current_setting('test.ent.owner')::UUID;
+INSERT INTO access_assignments(organization_id,plan_id,status,valid_until)
+VALUES(current_setting('test.ent.org')::UUID,'enterprise','active',now()+interval '1 day');
 INSERT INTO organization_members(organization_id,user_id,role)
 VALUES(current_setting('test.ent.org')::UUID,current_setting('test.ent.peer')::UUID,'employee');
 INSERT INTO production_jobs(organization_id,number,number_key,requested_customer_name,created_by)
@@ -90,6 +97,31 @@ DO $$ BEGIN
    PERFORM enterprise_connections_v1(current_setting('test.ent.org')::UUID);
    RAISE EXCEPTION 'Outsider read Enterprise configuration';
  EXCEPTION WHEN raise_exception THEN IF SQLERRM<>'Organization access denied' THEN RAISE; END IF; END;
+END $$;
+RESET ROLE;
+-- An explicit non-Enterprise or expired organization assignment must not fall
+-- back to Enterprise personal metadata on the owner.
+UPDATE auth.users SET raw_app_meta_data=jsonb_build_object('plan','enterprise','subscription_status','active')
+WHERE id=current_setting('test.ent.owner')::UUID;
+UPDATE access_assignments SET plan_id='pro'
+WHERE organization_id=current_setting('test.ent.org')::UUID;
+SELECT set_config('request.jwt.claim.sub',current_setting('test.ent.owner'),TRUE);
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+ BEGIN
+   PERFORM enterprise_connections_v1(current_setting('test.ent.org')::UUID);
+   RAISE EXCEPTION 'Personal Enterprise overrode organization Pro';
+ EXCEPTION WHEN raise_exception THEN IF SQLERRM<>'Enterprise subscription required' THEN RAISE; END IF; END;
+END $$;
+RESET ROLE;
+UPDATE access_assignments SET plan_id='enterprise',valid_until=now()-interval '1 day'
+WHERE organization_id=current_setting('test.ent.org')::UUID;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+ BEGIN
+   PERFORM enterprise_connections_v1(current_setting('test.ent.org')::UUID);
+   RAISE EXCEPTION 'Expired organization subscription accepted';
+ EXCEPTION WHEN raise_exception THEN IF SQLERRM<>'Enterprise subscription required' THEN RAISE; END IF; END;
 END $$;
 RESET ROLE;
 SELECT 'Enterprise connector permission checks passed' AS result;

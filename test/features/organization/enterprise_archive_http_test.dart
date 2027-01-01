@@ -31,8 +31,14 @@ class _LocalPath extends PathProviderPlatform {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final backend in ['filesystem', 'google-drive', 'google-drive-owner']) {
+    _testArchiveBackend(backend);
+  }
+}
+
+void _testArchiveBackend(String backend) {
   test(
-      'real connector transfers 32 MiB ZIP and failed confirmation keeps queue',
+      '$backend: real connector transfers 32 MiB ZIP and failed confirmation keeps queue',
       () async {
     const org = 'org-test';
     const job = '12345678-1234-4234-8234-123456789012';
@@ -52,8 +58,15 @@ void main() {
 import sys
 from http.server import ThreadingHTTPServer
 from server import Connector, make_handler
+from test_google_drive_archives import FakeDrive
+from google_drive_archives import GoogleDriveArchiveStore
+api = FakeDrive()
+drive = GoogleDriveArchiveStore('folder-id', lambda: api)
+owner_api = FakeDrive(owner_organization='$org')
+owner_drive = GoogleDriveArchiveStore('owner-folder', lambda: owner_api, owner_organization='$org')
 connector = Connector(secret='$secret', audience='$endpoint',
-    organization='$org', root=sys.argv[1])
+    organization='$org', root=sys.argv[1], archive_backend='$backend',
+    drive_store=drive, owner_drive_store=owner_drive)
 server = ThreadingHTTPServer(('127.0.0.1', 0),
     make_handler(connector, 'https://app.example.invalid'))
 print(server.server_port, flush=True)

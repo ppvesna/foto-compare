@@ -1,0 +1,5 @@
+# Optional dependencies for Google Workspace Shared Drive archive storage.
+google-api-python-client>=2.100,<3
+google-auth>=2.23,<3
+google-auth-httplib2>=0.2,<1
+google-auth-oauthlib>=1.2,<2

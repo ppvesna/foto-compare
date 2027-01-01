@@ -37,7 +37,14 @@ class ProtocolBundle {
       ],
       '',
       'Параметры расчёта и профиль камеры:',
-      const JsonEncoder.withIndent('  ').convert(protocol.comparisonParameters),
+      'Профиль камеры: ${protocol.cameraProfileName.isEmpty ? 'Не выбран' : protocol.cameraProfileName}',
+      'Формула цветового различия: ${protocol.deltaEFormula}',
+      'Апертура: ${protocol.apertureMm.toString().replaceAll('.', ',')} мм',
+      'Освещение: ${protocol.captureLighting}',
+      'Оптический фильтр: ${protocol.captureFilter}',
+      if (protocol.comparisonAlgorithm == 'trimatrix') 'Алгоритм: Trimatrix',
+      if (protocol.comparisonAlgorithm == 'pixel')
+        'Алгоритм: попиксельное сравнение',
     ].join('\n');
   }
 
